@@ -3,14 +3,16 @@ import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { statusLabels, statusColors, type RequestStatus } from "@/data/mockDashboard";
 import { Search, Calendar, MapPin, Loader2 } from "lucide-react";
-import { useRequests, type ApiRequest } from "@/hooks/useRequests";
+import { type ApiRequest } from "@/hooks/useRequests";
+import { useRequestHistory } from "@/hooks/useRequestHistory";
+import Pagination from "@/components/dashboard/Pagination";
 import { useAuth } from "@/contexts/AuthContext";
 import RequestDetailModal from "@/components/dashboard/RequestDetailModal";
 
 const MeasurerHistory = () => {
   const { user } = useAuth();
-  const { requests, loading } = useRequests();
   const [search, setSearch] = useState("");
+  const { requests, total, loading, page, totalPages, limit, setPage } = useRequestHistory("measurer", search);
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
 
   useEffect(() => { document.title = "История — Замерщик"; }, []);
@@ -35,7 +37,7 @@ const MeasurerHistory = () => {
           </div>
         </div>
 
-        <p className="text-sm text-muted-foreground">Всего выполнено: {filtered.length}</p>
+        <p className="text-sm text-muted-foreground">Всего выполнено: {total}</p>
 
         {loading ? (
           <div className="flex justify-center py-12"><Loader2 className="animate-spin text-muted-foreground" size={32} /></div>
@@ -64,6 +66,7 @@ const MeasurerHistory = () => {
             ))}
           </div>
         )}
+        <Pagination page={page} totalPages={totalPages} total={total} limit={limit} onPageChange={setPage} />
       </div>
 
       {selectedRequest && (

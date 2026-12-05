@@ -8,10 +8,12 @@ import { useAuth } from "@/contexts/AuthContext";
 import { uploadFile, fileUrl } from "@/lib/api";
 import { toast } from "sonner";
 import { useIsMobile } from "@/hooks/use-mobile";
+import Pagination from "@/components/dashboard/Pagination";
 
 const InstallerDashboard = () => {
   const { user } = useAuth();
-  const { requests, loading, updateRequest } = useRequests();
+  const [page, setPage] = useState(1);
+  const { requests, total, loading, updateRequest } = useRequests({ page, limit: 30, quick: "role_dashboard", sort: "role_dashboard" });
   const isMobile = useIsMobile();
   const [selected, setSelected] = useState<ApiRequest | null>(null);
 
@@ -208,6 +210,7 @@ const InstallerDashboard = () => {
           </div>
         )}
 
+        <Pagination page={page} totalPages={Math.max(1, Math.ceil(total / 30))} total={total} limit={30} onPageChange={setPage} />
         {selected && (
           <>
             {isMobile && (

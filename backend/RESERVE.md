@@ -10,6 +10,16 @@
 
 Команды ниже предполагают PostgreSQL 18, кластер `main`, базу `doorium_db` и вход с Timeweb на Yandex по `/root/doorium-new` как `xatab`.
 
+## Обновление основного Yandex без переключения
+
+Запустить на Timeweb после появления изменений в GitHub:
+
+```bash
+ssh -i /root/doorium-new xatab@93.77.162.149 'curl -fsSL https://raw.githubusercontent.com/Xatab4ik13/doorium-bold-vision/main/backend/deploy-primary.sh -o /tmp/doorium-deploy-primary.sh && bash /tmp/doorium-deploy-primary.sh'
+```
+
+Скрипт проверяет сервер `doorium` и основную базу, запускает серверные тесты и собирает сайт до остановки API. Перед установкой сохраняет предыдущие файлы, сайт и проверяемый дамп базы в `/var/backups/doorium-deploy-*`; при ошибке установки возвращает прежние файлы. `.env`, DNS, реплика и резервный backend не меняются. Фактическое выполнение обновления нужно подтвердить выводом команды; проверки HTTP не заменяют проверки CRM под рабочими ролями.
+
 ## 1. Ежедневные проверенные копии на Timeweb
 
 Выполняется на Timeweb после появления новых файлов в GitHub:

@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import api from "@/lib/api";
-import { useRequests, type ApiRequest } from "./useRequests";
+import { useRequests, useDashboardStats, type ApiRequest } from "./useRequests";
 
 vi.mock("@/lib/api", () => ({ default: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { info: vi.fn(), error: vi.fn() } }));
@@ -21,7 +21,7 @@ const request = (id: string): ApiRequest => ({
 const page = (data: ApiRequest[] = []) => ({ data, total: data.length, page: 1, limit: 1000 });
 
 function deferred<T>() {
-  let resolve!: (value: T) => void;
+  let resolve: (value: T) => void = () => {};
   const promise = new Promise<T>((res) => { resolve = res; });
   return { promise, resolve };
 }
@@ -103,5 +103,43 @@ describe("useRequests optimization", () => {
       await oldResponse.promise;
     });
     expect(result.current.requests[0]?.id).toBe("new");
+  });
+
+  it("refreshes mounted lists and statistics immediately after a successful save", async () => {
+    apiMock.mockImplementation(async (endpoint, options) => {
+      if (options?.method === "PUT") return { ...request("saved"), notes: "Обновлено" } as any;
+      if (endpoint.includes("dashboard-stats")) return { stats: { total: 1 } } as any;
+      return page([request("saved")]) as any;
+    });
+    const { result } = renderHook(() => ({
+      mutation: useRequests({ autoFetch: false }),
+      list: useRequests({ limit: 6 }),
+      stats: useDashboardStats(),
+    }));
+    await act(async () => { await Promise.resolve(); });
+    apiMock.mockClear();
+    await act(async () => { await result.current.mutation.updateRequest("saved", { notes: "Обновлено" }); });
+    expect(apiMock.mock.calls.some(([endpoint]) => endpoint.includes("limit=6"))).toBe(true);
+    expect(apiMock.mock.calls.some(([endpoint]) => endpoint.includes("dashboard-stats"))).toBe(true);
+  });
+
+  it("does not let a pre-save response revert the saved row", async () => {
+    const oldResponse = deferred<any>();
+    const refreshResponse = deferred<any>();
+    let reads = 0;
+    apiMock.mockImplementation((endpoint, options) => {
+      if (options?.method === "PUT") return Promise.resolve({ ...request("saved"), notes: "Новое" }) as any;
+      reads++;
+      if (reads === 1) return Promise.resolve(page([request("saved")])) as any;
+      return (reads === 2 ? oldResponse.promise : refreshResponse.promise) as any;
+    });
+    const { result } = renderHook(() => useRequests({ pollInterval: null }));
+    await act(async () => { await Promise.resolve(); });
+    act(() => { void result.current.fetchRequests(true); });
+    await act(async () => { await result.current.updateRequest("saved", { notes: "Новое" }); });
+    await act(async () => { oldResponse.resolve(page([request("saved")])); });
+    expect(result.current.requests[0].notes).toBe("Новое");
+    await act(async () => { refreshResponse.resolve(page([{ ...request("saved"), notes: "Новое" }])); });
+    expect(result.current.requests[0].notes).toBe("Новое");
   });
 });

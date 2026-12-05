@@ -552,18 +552,32 @@ app.get('/api/requests', auth, async (req, res) => {
     appendRequestAccess(req.user, conds, params);
     idx = params.length + 1;
 
+    if (city && city !== 'all') { conds.push(`city = $${idx++}`); params.push(city); }
+
     const baseConds = [...conds];
     const baseParams = [...params];
 
     if (search) {
-      conds.push(`(client_name ILIKE $${idx} OR number ILIKE $${idx} OR client_address ILIKE $${idx} OR client_phone ILIKE $${idx} OR city ILIKE $${idx})`);
+      const historySearch = ['history', 'partner_history'].includes(req.query.search_fields);
+      const searchColumns = req.query.search_fields === 'files' ? ['client_name', 'number'] : historySearch
+        ? ['client_name', 'number', 'client_address']
+        : ['client_name', 'number', 'client_address', 'client_phone', 'city'];
+      const searchConds = searchColumns.map(column => `${column} ILIKE $${idx}`);
       params.push(`%${search}%`); idx++;
+      if (req.query.search_fields === 'partner_history') {
+        searchConds.push(`regexp_replace(COALESCE(client_phone, ''), '\\s', '', 'g') ILIKE $${idx}`);
+        params.push(`%${String(search).replace(/\s/g, '')}%`); idx++;
+      }
+      conds.push(`(${searchConds.join(' OR ')})`);
     }
     if (status && status !== 'all') { conds.push(`status = $${idx++}`); params.push(status); }
+    if (typeof req.query.statuses === 'string' && req.query.statuses) {
+      conds.push(`status = ANY($${idx++}::text[])`);
+      params.push(req.query.statuses.split(','));
+    }
     if (type && type !== 'all') { conds.push(`type = $${idx++}`); params.push(type); }
     if (measurer_id && measurer_id !== 'all') { conds.push(`measurer_id = $${idx++}`); params.push(measurer_id); }
     if (installer_id && installer_id !== 'all') { conds.push(`installer_id = $${idx++}`); params.push(installer_id); }
-    if (city && city !== 'all') { conds.push(`city = $${idx++}`); params.push(city); }
     if (partner_id && partner_id !== 'all') { conds.push(`partner_id = $${idx++}`); params.push(partner_id); }
     if (source && source !== 'all') { conds.push(`source = $${idx++}`); params.push(source); }
     const allowedDateFields = ['created_at', 'closed_at', 'agreed_date'];
@@ -581,6 +595,10 @@ app.get('/api/requests', auth, async (req, res) => {
     if (scheduledQuery) conds.push(`agreed_date IS NOT NULL`);
 
     if (quick === 'new') conds.push(`status = 'new'`);
+    else if (quick === 'closed') conds.push(`status = 'closed'`);
+    else if (quick === 'unassigned') conds.push(`status = 'new' AND measurer_id IS NULL AND installer_id IS NULL`);
+    else if (quick === 'role_dashboard' && ['measurer', 'installer'].includes(req.user.role)) conds.push(`status <> 'cancelled'`);
+    else if (quick === 'files') conds.push(`jsonb_array_length(COALESCE(photos, '[]'::jsonb)) > 0`);
     else if (quick === 'in_progress') conds.push(`status NOT IN ('new','closed','cancelled')`);
     else if (quick === 'pending') conds.push(`status = 'pending'`);
     else if (quick === 'reclamation') conds.push(`type = 'reclamation'`);
@@ -597,16 +615,35 @@ app.get('/api/requests', auth, async (req, res) => {
     const sortCol = requestedDateField === 'closed_at'
       ? (hasClosedAtColumn ? 'closed_at' : 'updated_at')
       : requestedDateField;
-    const orderBy = `ORDER BY ${sortCol} DESC NULLS LAST, created_at DESC`;
+    let orderBy = `ORDER BY ${sortCol} DESC NULLS LAST, created_at DESC`;
+    if (req.query.sort === 'role_dashboard') {
+      if (req.user.role === 'installer') {
+        orderBy = `ORDER BY CASE WHEN status = 'closed' THEN 1 ELSE 0 END, agreed_date ASC NULLS LAST, created_at DESC`;
+      } else if (req.user.role === 'measurer') {
+        orderBy = `ORDER BY CASE WHEN status IN ('measurement_done','closed') THEN 1 ELSE 0 END, created_at DESC`;
+      } else if (req.user.role === 'partner') {
+        orderBy = `ORDER BY CASE WHEN status = 'closed' THEN 1 ELSE 0 END, created_at DESC`;
+      }
+    }
     const dataQuery = `SELECT * FROM requests ${where} ${orderBy} LIMIT $${idx} OFFSET $${idx+1}`;
     const dataParams = [...params, parseInt(limit), offset];
     const [dataRes, countRes, countsRes] = await Promise.all([
       pool.query(dataQuery, dataParams),
       pool.query(`SELECT COUNT(*)::int as total FROM requests ${where}`, params),
-      pool.query(`SELECT COUNT(*)::int as "all", COUNT(*) FILTER (WHERE status='new')::int as "new", COUNT(*) FILTER (WHERE status='pending')::int as "pending", COUNT(*) FILTER (WHERE status NOT IN ('new','closed','cancelled'))::int as "in_progress", COUNT(*) FILTER (WHERE type='reclamation')::int as "reclamation" FROM requests ${baseWhere}`, baseParams)
+      req.query.include_counts === '0'
+        ? Promise.resolve({ rows: [] })
+        : pool.query(`SELECT COUNT(*)::int as "all", COUNT(*) FILTER (WHERE status='new')::int as "new", COUNT(*) FILTER (WHERE status='pending')::int as "pending", COUNT(*) FILTER (WHERE status NOT IN ('new','closed','cancelled'))::int as "in_progress", COUNT(*) FILTER (WHERE type='reclamation')::int as "reclamation" FROM requests ${baseWhere}`, baseParams)
     ]);
 
     let requestsData = dataRes.rows;
+    let fileStats;
+    if (req.query.include_file_stats === '1') {
+      const [filteredFiles, allFiles] = await Promise.all([
+        pool.query(`SELECT COUNT(*) FILTER (WHERE jsonb_array_length(COALESCE(photos, '[]'::jsonb)) > 0)::int AS "requestsWithFiles" FROM requests ${where}`, params),
+        pool.query(`SELECT COALESCE(SUM(jsonb_array_length(COALESCE(photos, '[]'::jsonb))), 0)::int AS "totalFiles" FROM requests ${baseWhere}`, baseParams),
+      ]);
+      fileStats = { ...filteredFiles.rows[0], ...allFiles.rows[0] };
+    }
     const partnerIds = [...new Set(requestsData.map((row) => row.partner_id).filter(Boolean))];
     if (partnerIds.length > 0) {
       const partnerRes = await pool.query(
@@ -626,7 +663,8 @@ app.get('/api/requests', auth, async (req, res) => {
       total: countRes.rows[0].total,
       page: parseInt(page),
       limit: parseInt(limit),
-      counts: countsRes.rows[0]
+      counts: countsRes.rows[0],
+      ...(fileStats ? { fileStats } : {})
     });
   } catch (err) {
     console.error('Get requests error:', err);

@@ -3,14 +3,16 @@ import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { statusLabels, statusColors, requestTypeLabels, type RequestStatus } from "@/data/mockDashboard";
 import { Search, Loader2 } from "lucide-react";
-import { useRequests, type ApiRequest } from "@/hooks/useRequests";
+import { type ApiRequest } from "@/hooks/useRequests";
+import { useRequestHistory } from "@/hooks/useRequestHistory";
+import Pagination from "@/components/dashboard/Pagination";
 import { useAuth } from "@/contexts/AuthContext";
 import RequestDetailModal from "@/components/dashboard/RequestDetailModal";
 
 const PartnerHistory = () => {
   const { user } = useAuth();
-  const { requests, loading } = useRequests();
   const [search, setSearch] = useState("");
+  const { requests, total, loading, page, totalPages, limit, setPage } = useRequestHistory("partner", search);
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
 
   useEffect(() => { document.title = "История заявок — Партнёр"; }, []);
@@ -37,7 +39,7 @@ const PartnerHistory = () => {
           </div>
         </div>
 
-        <p className="text-sm text-muted-foreground">Всего завершено: {filtered.length}</p>
+        <p className="text-sm text-muted-foreground">Всего завершено: {total}</p>
 
         {loading ? (
           <div className="flex justify-center py-12"><Loader2 className="animate-spin text-muted-foreground" size={32} /></div>
@@ -71,6 +73,7 @@ const PartnerHistory = () => {
             ))}
           </div>
         )}
+        <Pagination page={page} totalPages={totalPages} total={total} limit={limit} onPageChange={setPage} />
       </div>
 
       {selectedRequest && (

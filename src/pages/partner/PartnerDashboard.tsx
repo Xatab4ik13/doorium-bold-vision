@@ -7,14 +7,16 @@ import { MapPin, Calendar, Search, Loader2, CheckCircle2 } from "lucide-react";
 import { useRequests, type ApiRequest } from "@/hooks/useRequests";
 import { useAuth } from "@/contexts/AuthContext";
 import RequestDetailModal from "@/components/dashboard/RequestDetailModal";
+import Pagination from "@/components/dashboard/Pagination";
 
 const PartnerDashboard = () => {
   const { user } = useAuth();
-  const { requests, loading, updateRequest, createRequest } = useRequests();
   const [searchParams] = useSearchParams();
   const searchFromUrl = searchParams.get("search") || "";
   const [search, setSearch] = useState(searchFromUrl);
   const [filterType, setFilterType] = useState<"all" | RequestType>("all");
+  const [page, setPage] = useState(1);
+  const { requests, total, loading, updateRequest, createRequest } = useRequests({ page, limit: 30, search, searchFields: "partner_history", type: filterType, sort: "role_dashboard" });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
 
   useEffect(() => { document.title = "Мои заявки — Партнёр"; }, []);
@@ -53,7 +55,7 @@ const PartnerDashboard = () => {
             <input
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
               autoComplete="off"
               placeholder="Поиск по клиенту, адресу, номеру..."
               className="w-full pl-9 pr-4 py-2 rounded-lg border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-ring"
@@ -68,7 +70,7 @@ const PartnerDashboard = () => {
             ]).map((f) => (
               <button
                 key={f.value}
-                onClick={() => setFilterType(f.value)}
+                onClick={() => { setFilterType(f.value); setPage(1); }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
                   filterType === f.value
                     ? "bg-primary text-primary-foreground"
@@ -156,6 +158,7 @@ const PartnerDashboard = () => {
             )}
           </div>
         )}
+        <Pagination page={page} totalPages={Math.max(1, Math.ceil(total / 30))} total={total} limit={30} onPageChange={setPage} />
       </div>
 
       {selectedRequest && (

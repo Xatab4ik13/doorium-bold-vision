@@ -1,3 +1,6 @@
 - Any CRM element rendered via createPortal must carry the `dashboard-theme` class on its root; portals escape the CRM wrapper and otherwise inherit the public site palette.
 - Keep measurer ranking in a pure helper with regression tests; it counts completed measurement requests independently of installation and partner rankings.
 - Start bridge delivery immediately after a local request save, before notifications; notification delays or failures must not prevent synchronization. Cover bridge behavior with backend regression tests.
+- Dispatch shared request invalidation after successful mutations so mounted lists, calendars and aggregates refresh without waiting for polling.
+- Use server-side status/search filters and bounded pages for order history; keep each screen's existing status and search semantics.
+- Deploy primary updates only after hostname and PostgreSQL-primary checks, building before service interruption and preserving rollback files and .env.

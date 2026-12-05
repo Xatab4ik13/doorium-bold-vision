@@ -5,12 +5,14 @@ import { Image, FolderOpen, Search, Download, Eye, ChevronDown, ChevronRight, Lo
 import { useRequests, type ApiRequest } from "@/hooks/useRequests";
 import { useAuth } from "@/contexts/AuthContext";
 import { fileUrl } from "@/lib/api";
+import Pagination from "@/components/dashboard/Pagination";
 
 
 const ManagerFiles = () => {
   const { user } = useAuth();
-  const { requests, loading } = useRequests();
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const { requests, total, fileStats, loading } = useRequests({ page, limit: 30, quick: search ? undefined : "files", search, searchFields: "files", includeFileStats: true, notifyOnNew: false });
   const [expandedRequests, setExpandedRequests] = useState<Set<string>>(new Set());
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
@@ -37,7 +39,7 @@ const ManagerFiles = () => {
     setExpandedRequests(next);
   };
 
-  const totalFiles = requests.reduce((sum, r) => sum + (r.photos?.length || 0), 0);
+  const totalFiles = fileStats.totalFiles;
 
   if (loading) {
     return (
@@ -57,7 +59,7 @@ const ManagerFiles = () => {
         <div className="flex flex-wrap gap-3">
           <div className="flex items-center gap-2 px-4 py-2 bg-card border border-border rounded-lg text-sm">
             <FolderOpen size={16} className="text-muted-foreground" />
-            <span className="font-medium">{requestsWithFiles.length}</span>
+            <span className="font-medium">{fileStats.requestsWithFiles}</span>
             <span className="text-muted-foreground">заявок с файлами</span>
           </div>
           <div className="flex items-center gap-2 px-4 py-2 bg-card border border-border rounded-lg text-sm">
@@ -70,7 +72,7 @@ const ManagerFiles = () => {
         <div className="relative max-w-md">
           <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input type="text" autoComplete="off" placeholder="Поиск по номеру или клиенту..."
-            value={search} onChange={(e) => setSearch(e.target.value)}
+            value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }}
             className="w-full pl-9 pr-4 py-2 rounded-lg border border-border bg-card text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
         </div>
 
@@ -142,6 +144,7 @@ const ManagerFiles = () => {
             </CardContent></Card>
           )}
         </div>
+        <Pagination page={page} totalPages={Math.max(1, Math.ceil(total / 30))} total={total} limit={30} onPageChange={setPage} />
       </div>
 
       {/* Lightbox preview */}

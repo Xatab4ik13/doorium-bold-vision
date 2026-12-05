@@ -6,10 +6,12 @@ import { UserCheck, ArrowRight, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { useRequests, useUsers, type ApiRequest } from "@/hooks/useRequests";
 import { useAuth } from "@/contexts/AuthContext";
+import Pagination from "@/components/dashboard/Pagination";
 
 const ManagerAssign = () => {
   const { user } = useAuth();
-  const { requests, loading, updateRequest } = useRequests();
+  const [page, setPage] = useState(1);
+  const { requests, total, loading, updateRequest } = useRequests({ quick: "unassigned", page, limit: 30 });
   const { getByRole, loading: usersLoading } = useUsers();
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
   const [selectedExecutorId, setSelectedExecutorId] = useState<string>("");
@@ -61,7 +63,7 @@ const ManagerAssign = () => {
                 <CardTitle className="text-base flex items-center justify-between">
                   Нераспределённые
                   <span className="text-xs bg-primary text-primary-foreground px-2 py-0.5 rounded-full">
-                    {unassigned.length}
+                    {total}
                   </span>
                 </CardTitle>
               </CardHeader>
@@ -93,6 +95,7 @@ const ManagerAssign = () => {
                     </div>
                   ))
                 )}
+                <Pagination page={page} totalPages={Math.max(1, Math.ceil(total / 30))} total={total} limit={30} onPageChange={setPage} />
               </CardContent>
             </Card>
 

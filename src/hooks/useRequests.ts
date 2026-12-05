@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import api from "@/lib/api";
 import { toast } from "sonner";
+import { notifyRequestsChanged, REQUESTS_CHANGED_EVENT } from "@/lib/requestEvents";
 
 export interface ApiRequest {
   id: string;
@@ -83,6 +84,13 @@ const POLL_INTERVAL = 10000;
 const FULL_FETCH_LIMIT = 10000;
 
 interface UseRequestsOptions {
+  page?: number;
+  statuses?: string;
+  search?: string;
+  searchFields?: "history" | "partner_history" | "files";
+  includeFileStats?: boolean;
+  type?: string;
+  sort?: "role_dashboard";
   scheduled?: boolean;
   dateFrom?: string;
   dateTo?: string;
@@ -96,6 +104,13 @@ interface UseRequestsOptions {
 
 export function useRequests(options: UseRequestsOptions = {}) {
   const {
+    page = 1,
+    statuses,
+    search,
+    searchFields,
+    includeFileStats = false,
+    type,
+    sort,
     scheduled = false,
     dateFrom,
     dateTo,
@@ -107,6 +122,8 @@ export function useRequests(options: UseRequestsOptions = {}) {
     notifyOnNew = true,
   } = options;
   const [requests, setRequests] = useState<ApiRequest[]>([]);
+  const [total, setTotal] = useState(0);
+  const [fileStats, setFileStats] = useState({ requestsWithFiles: 0, totalFiles: 0 });
   const [loading, setLoading] = useState(autoFetch);
   const prevCountRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
@@ -115,13 +132,19 @@ export function useRequests(options: UseRequestsOptions = {}) {
     const requestSeq = ++requestSeqRef.current;
     try {
       if (!silent) setLoading(true);
-      const params = new URLSearchParams({ page: "1", limit: String(limit) });
+      const params = new URLSearchParams({ page: String(page), limit: String(limit), include_counts: "0" });
+      if (statuses) params.set("statuses", statuses);
+      if (search) params.set("search", search);
+      if (searchFields) params.set("search_fields", searchFields);
+      if (includeFileStats) params.set("include_file_stats", "1");
+      if (type && type !== "all") params.set("type", type);
+      if (sort) params.set("sort", sort);
       if (scheduled) params.set("scheduled", "1");
       if (dateFrom) params.set("date_from", dateFrom);
       if (dateTo) params.set("date_to", dateTo);
       if (dateField) params.set("date_field", dateField);
       if (quick) params.set("quick", quick);
-      const response = await api<ApiRequest[] | { data: ApiRequest[] }>(`/api/requests?${params.toString()}`, { auth: true });
+      const response = await api<ApiRequest[] | { data: ApiRequest[]; total: number; fileStats?: typeof fileStats }>(`/api/requests?${params.toString()}`, { auth: true });
       if (requestSeq !== requestSeqRef.current) return;
       const data = Array.isArray(response) ? response : response.data;
 
@@ -134,12 +157,14 @@ export function useRequests(options: UseRequestsOptions = {}) {
       }
       prevCountRef.current = data.length;
       setRequests(data);
+      setTotal(Array.isArray(response) ? data.length : response.total);
+      if (!Array.isArray(response) && response.fileStats) setFileStats(response.fileStats);
     } catch (err: any) {
       if (requestSeq === requestSeqRef.current && !silent) toast.error(err.message || "Ошибка загрузки заявок");
     } finally {
       if (requestSeq === requestSeqRef.current) setLoading(false);
     }
-  }, [scheduled, dateFrom, dateTo, dateField, limit, quick, notifyOnNew]);
+  }, [page, statuses, search, searchFields, includeFileStats, type, sort, scheduled, dateFrom, dateTo, dateField, limit, quick, notifyOnNew]);
 
   useEffect(() => {
     if (!autoFetch) {
@@ -157,11 +182,14 @@ export function useRequests(options: UseRequestsOptions = {}) {
       if (document.visibilityState === "visible") fetchRequests(true);
     };
     document.addEventListener("visibilitychange", handleVisibility);
+    const handleChanged = () => fetchRequests(true);
+    window.addEventListener(REQUESTS_CHANGED_EVENT, handleChanged);
 
     return () => {
       requestSeqRef.current += 1;
       if (timer) clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener(REQUESTS_CHANGED_EVENT, handleChanged);
     };
   }, [fetchRequests, pollInterval, autoFetch]);
 
@@ -173,14 +201,13 @@ export function useRequests(options: UseRequestsOptions = {}) {
         auth: true,
       });
 
-      let mergedRequest: ApiRequest | null = null;
+      requestSeqRef.current += 1;
       setRequests(prev => prev.map((r) => {
         if (r.id !== id) return r;
-        mergedRequest = { ...r, ...updated };
-        return mergedRequest;
+        return { ...r, ...updated };
       }));
-
-      return mergedRequest || updated;
+      notifyRequestsChanged();
+      return updated;
     } catch (err: any) {
       toast.error(err.message || "Ошибка обновления");
       throw err;
@@ -194,8 +221,10 @@ export function useRequests(options: UseRequestsOptions = {}) {
         body: data,
         auth: true,
       });
+      requestSeqRef.current += 1;
       setRequests(prev => [created, ...prev]);
       prevCountRef.current = (prevCountRef.current || 0) + 1;
+      notifyRequestsChanged();
       return created;
     } catch (err: any) {
       toast.error(err.message || "Ошибка создания");
@@ -206,15 +235,17 @@ export function useRequests(options: UseRequestsOptions = {}) {
   const deleteRequest = useCallback(async (id: string) => {
     try {
       await api(`/api/requests/${id}`, { method: "DELETE", auth: true });
+      requestSeqRef.current += 1;
       setRequests(prev => prev.filter((r) => r.id !== id));
       prevCountRef.current = (prevCountRef.current || 0) - 1;
+      notifyRequestsChanged();
     } catch (err: any) {
       toast.error(err.message || "Ошибка удаления");
       throw err;
     }
   }, []);
 
-  return { requests, loading, fetchRequests, updateRequest, createRequest, deleteRequest, setRequests };
+  return { requests, total, fileStats, loading, fetchRequests, updateRequest, createRequest, deleteRequest, setRequests };
 }
 
 export function useDashboardStats(pollInterval = 60000) {
@@ -246,10 +277,13 @@ export function useDashboardStats(pollInterval = 60000) {
       if (document.visibilityState === "visible") fetchStats(true);
     };
     document.addEventListener("visibilitychange", handleVisibility);
+    const handleChanged = () => fetchStats(true);
+    window.addEventListener(REQUESTS_CHANGED_EVENT, handleChanged);
     return () => {
       requestSeqRef.current += 1;
       if (timer) clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener(REQUESTS_CHANGED_EVENT, handleChanged);
     };
   }, [fetchStats, pollInterval]);
 

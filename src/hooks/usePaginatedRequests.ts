@@ -3,6 +3,7 @@ import api from "@/lib/api";
 import { toast } from "sonner";
 import { type ApiRequest } from "@/hooks/useRequests";
 import { type FilterState } from "@/components/dashboard/RequestFilters";
+import { REQUESTS_CHANGED_EVENT } from "@/lib/requestEvents";
 
 const POLL_INTERVAL = 10000;
 const DEFAULT_LIMIT = 30;
@@ -137,7 +138,7 @@ export function usePaginatedRequests(filters: FilterState, options: UsePaginated
   useEffect(() => {
     setPage(1);
     prevTotalRef.current = null;
-  }, [filters.search, filters.status, filters.type, filters.source, filters.measurerId, filters.installerId, filters.partnerId, filters.dateFrom, filters.dateTo, filters.dateField, quickFilter]);
+  }, [filters.search, filters.status, filters.type, filters.city, filters.source, filters.measurerId, filters.installerId, filters.partnerId, filters.dateFrom, filters.dateTo, filters.dateField, quickFilter]);
 
   useEffect(() => {
     fetchRequests();
@@ -148,10 +149,13 @@ export function usePaginatedRequests(filters: FilterState, options: UsePaginated
       if (document.visibilityState === "visible") fetchRequests(true);
     };
     document.addEventListener("visibilitychange", handleVisibility);
+    const handleChanged = () => fetchRequests(true);
+    window.addEventListener(REQUESTS_CHANGED_EVENT, handleChanged);
     return () => {
       requestSeqRef.current += 1;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener(REQUESTS_CHANGED_EVENT, handleChanged);
     };
   }, [fetchRequests]);
 

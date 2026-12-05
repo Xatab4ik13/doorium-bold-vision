@@ -167,3 +167,91 @@ test('dashboard stats return concrete aggregates and reject partners', async () 
   assert.ok(measurerQuery.includes("r.type = 'measurement'"));
   assert.ok(measurerQuery.includes("r.status IN ('measurement_done','closed')"));
 });
+
+async function runListQuery(query, user = { role: 'admin', id: 'admin-id' }) {
+  const queries = [];
+  const context = vm.createContext({
+    console: { error() {} },
+    app: { get(path, ...handlers) { this.handler = handlers.at(-1); } },
+    auth() {}, hasClosedAtColumn: true,
+    pool: { query: async (sql, params) => {
+      queries.push({ sql, params });
+      return { rows: sql.startsWith('SELECT *') ? [] : [{ total: 61, all: 100 }] };
+    } },
+  });
+  vm.runInContext(`${extractFunction('appendRequestAccess')}\n${extractGetRoute('/api/requests')}`, context);
+  const res = response();
+  await context.app.handler({ query, user }, res);
+  assert.equal(res.statusCode, 200);
+  return { queries, body: res.body };
+}
+
+test('closed dashboard link filters completed orders instead of returning every status', async () => {
+  const { queries } = await runListQuery({ quick: 'closed' });
+  assert.match(queries[0].sql, /WHERE status = 'closed'/);
+});
+
+test('assignment loads only new requests without the existing primary executors', async () => {
+  const { queries } = await runListQuery({ quick: 'unassigned' });
+  assert.match(queries[0].sql, /status = 'new' AND measurer_id IS NULL AND installer_id IS NULL/);
+});
+
+test('history status filter preserves role access and paginates thirty rows', async () => {
+  const { queries, body } = await runListQuery(
+    { statuses: 'measurement_done,closed', page: '2', limit: '30', include_counts: '0', search: 'Клиент', search_fields: 'history' },
+    { role: 'measurer', id: 'm1' },
+  );
+  assert.match(queries[0].sql, /measurer_id = \$1/);
+  assert.match(queries[0].sql, /status = ANY\(\$3::text\[\]\)/);
+  assert.deepEqual([...queries[0].params.slice(-2)], [30, 30]);
+  assert.deepEqual([...queries[0].params[2]], ['measurement_done', 'closed']);
+  assert.ok(!queries[0].sql.includes('client_phone ILIKE'));
+  assert.ok(!queries[0].sql.includes('city ILIKE'));
+  assert.equal(queries.length, 2);
+  assert.equal(body.total, 61);
+});
+
+test('partner history keeps cancelled requests and normalized phone search', async () => {
+  const { queries } = await runListQuery(
+    { statuses: 'closed,cancelled', search: '+7 900', search_fields: 'partner_history', include_counts: '0' },
+    { role: 'partner', id: 'p1' },
+  );
+  assert.match(queries[0].sql, /partner_id = \$1/);
+  assert.match(queries[0].sql, /regexp_replace/);
+  assert.equal(queries[0].params[2], '%+7900%');
+  assert.deepEqual([...queries[0].params[3]], ['closed', 'cancelled']);
+});
+
+test('installer dashboard puts open work first by its agreed date before closed work', async () => {
+  const { queries } = await runListQuery({ quick: 'role_dashboard', sort: 'role_dashboard', limit: '30' }, { role: 'installer', id: 'i1' });
+  assert.match(queries[0].sql, /status <> 'cancelled'/);
+  assert.match(queries[0].sql, /ORDER BY CASE WHEN status = 'closed' THEN 1 ELSE 0 END, agreed_date ASC NULLS LAST/);
+  assert.deepEqual([...queries[0].params.slice(-2)], [30, 0]);
+});
+
+test('measurer dashboard retains completed measurements after active work', async () => {
+  const { queries } = await runListQuery({ quick: 'role_dashboard', sort: 'role_dashboard', limit: '30' }, { role: 'measurer', id: 'm1' });
+  assert.match(queries[0].sql, /CASE WHEN status IN \('measurement_done','closed'\) THEN 1 ELSE 0 END/);
+});
+
+test('file list filters attachments in SQL and keeps global file counts independent of search', async () => {
+  const { queries } = await runListQuery({ quick: 'files', search: 'Клиент', search_fields: 'files', include_file_stats: '1', include_counts: '0', limit: '30' });
+  assert.match(queries[0].sql, /jsonb_array_length/);
+  assert.ok(!queries[0].sql.includes('client_address ILIKE'));
+  const totalsQuery = queries.find(q => q.sql.includes('AS "totalFiles"'));
+  assert.ok(totalsQuery);
+  assert.equal(totalsQuery.params.length, 0);
+});
+
+test('manager quick counters use the selected city, and all-city mode has no city restriction', async () => {
+  const selected = await runListQuery({ city: 'Москва', status: 'new' });
+  const counters = selected.queries.find(q => q.sql.includes('as "all"'));
+  assert.ok(counters);
+  assert.match(counters.sql, /WHERE city = \$1/);
+  assert.deepEqual([...counters.params], ['Москва']);
+  const all = await runListQuery({ city: 'all' });
+  const allCounters = all.queries.find(q => q.sql.includes('as "all"'));
+  assert.ok(allCounters);
+  assert.equal(allCounters.params.length, 0);
+  assert.ok(!allCounters.sql.includes('WHERE city'));
+});
