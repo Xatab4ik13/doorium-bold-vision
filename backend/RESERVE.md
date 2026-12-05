@@ -106,7 +106,7 @@ sudo -u postgres psql -d doorium_db -tAc "SELECT to_regclass('public.replication
 LATEST_DUMP=$(ls -1t /root/backups/doorium/doorium-*.dump | head -n 1)
 sudo pg_createcluster 18 restoretest --port 5433 --start
 sudo -u postgres createdb -p 5433 doorium_restore_test
-sudo -u postgres pg_restore -p 5433 --no-owner -d doorium_restore_test "$LATEST_DUMP"
+sudo cat "$LATEST_DUMP" | sudo -u postgres pg_restore -p 5433 --no-owner -d doorium_restore_test
 sudo -u postgres psql -p 5433 -d doorium_restore_test -tAc "SELECT COUNT(*) FROM requests;"
 sudo pg_dropcluster 18 restoretest --stop
 ```
