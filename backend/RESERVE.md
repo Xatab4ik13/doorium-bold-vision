@@ -100,18 +100,18 @@ sudo -u postgres psql -d doorium_db -tAc "SELECT to_regclass('public.replication
 
 ## 4. Проверить восстановление из отдельной копии
 
-На Timeweb, не затрагивая рабочую базу:
+База Timeweb — read-only реплика, поэтому тест идёт во временном отдельном кластере на порту 5433; реплика не затрагивается:
 
 ```bash
 LATEST_DUMP=$(ls -1t /root/backups/doorium/doorium-*.dump | head -n 1)
-sudo -u postgres dropdb --if-exists doorium_restore_test
-sudo -u postgres createdb doorium_restore_test
-sudo -u postgres pg_restore -d doorium_restore_test "$LATEST_DUMP"
-sudo -u postgres psql -d doorium_restore_test -tAc "SELECT COUNT(*) FROM requests;"
-sudo -u postgres dropdb doorium_restore_test
+sudo pg_createcluster 18 restoretest --port 5433 --start
+sudo -u postgres createdb -p 5433 doorium_restore_test
+sudo -u postgres pg_restore -p 5433 --no-owner -d doorium_restore_test "$LATEST_DUMP"
+sudo -u postgres psql -p 5433 -d doorium_restore_test -tAc "SELECT COUNT(*) FROM requests;"
+sudo pg_dropcluster 18 restoretest --stop
 ```
 
-Число заявок должно совпасть с базой Yandex на момент копии. Тестовая база удаляется только после успешного чтения.
+Число заявок должно совпасть с базой Yandex на момент копии. Временный кластер удаляется только после успешного чтения.
 
 ## 5. Резервный сайт и CRM на Timeweb
 
@@ -155,6 +155,8 @@ curl -kfsS --resolve crm.doorium.ru:443:127.0.0.1 https://crm.doorium.ru/manifes
 Если сертификатов на Timeweb нет, их нужно безопасно скопировать с Yandex или выпустить отдельно до переключения; не запускать Certbot вслепую, пока DNS ведёт на другой сервер.
 
 ## 6. Ручное переключение Yandex → Timeweb
+
+Перед переключением повторно запустить `install-reserve-frontend.sh`: он обновит копию сертификата и версию сайта на Timeweb.
 
 Выполнять только в согласованное время.
 
