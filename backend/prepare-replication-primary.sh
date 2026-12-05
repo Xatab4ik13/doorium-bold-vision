@@ -47,5 +47,5 @@ fi
 
 systemctl restart postgresql
 systemctl is-active --quiet postgresql
-curl -fsS --max-time 20 http://127.0.0.1:3001/health > /dev/null
+curl -fsS --max-time 20 https://api.doorium.ru/health > /dev/null
 printf 'Yandex replication primary is ready; Timeweb access is limited to %s/32.\n' "${TIMEWEB_IP}"
