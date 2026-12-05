@@ -158,7 +158,17 @@ curl -kfsS --resolve crm.doorium.ru:443:127.0.0.1 https://crm.doorium.ru/manifes
 
 Перед переключением повторно запустить `install-reserve-frontend.sh`: он обновит копию сертификата и версию сайта на Timeweb.
 
-Выполнять только в согласованное время.
+Выполнять только в согласованное время. Пробное переключение не проводилось по решению пользователя (05.12.2026).
+
+Основной путь — скрипт `failover-to-timeweb.sh`: он останавливает writer на Yandex до промоута Timeweb, ждёт воспроизведения журнала, и при любой ошибке до промоута сам возвращает writer на Yandex. Скрипт закрывает временный SSH-туннель, потому что он занимает порт API `3001`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xatab4ik13/doorium-bold-vision/main/backend/failover-to-timeweb.sh -o /root/failover-to-timeweb.sh
+chmod 700 /root/failover-to-timeweb.sh
+CONFIRM_DOORIUM_FAILOVER=yes /root/failover-to-timeweb.sh
+```
+
+Ручные шаги ниже — резервный вариант, если скрипт недоступен.
 
 1. Остановить writer на Yandex:
 
@@ -196,7 +206,15 @@ sudo systemctl disable --now doorium-backup.timer
 
 **Нельзя просто запустить Yandex backend и вернуть DNS:** после промоута Timeweb базы разойдутся.
 
-Сначала остановить Timeweb writer, затем пересоздать Yandex как реплику актуальной базы Timeweb через `pg_basebackup` либо выполнить проверенный `pg_rewind`. После синхронизации Yandex промоутится, Timeweb остаётся выключенным для записи, и только затем DNS возвращается на `93.77.162.149`.
+Основной путь — скрипт `failback-to-yandex.sh` на Timeweb: он сохраняет проверяемую копию живых данных Timeweb, останавливает Timeweb writer, восстанавливает Yandex в отдельную базу `doorium_db_new`, сверяет число заявок и владельца таблиц, и только затем меняет базы местами. Прежняя база Yandex переименовывается и сохраняется, не удаляется.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xatab4ik13/doorium-bold-vision/main/backend/failback-to-yandex.sh -o /root/failback-to-yandex.sh
+chmod 700 /root/failback-to-yandex.sh
+CONFIRM_DOORIUM_FAILBACK=yes /root/failback-to-yandex.sh
+```
+
+Если скрипт недоступен: сначала остановить Timeweb writer, затем пересоздать Yandex как реплику актуальной базы Timeweb через `pg_basebackup` либо выполнить проверенный `pg_rewind`. После синхронизации Yandex промоутится, Timeweb остаётся выключенным для записи, и только затем DNS возвращается на `93.77.162.149`.
 
 До выполнения этой процедуры единственный writer — Timeweb.
 
