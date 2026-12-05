@@ -51,6 +51,13 @@ NGINX
 ln -sf /etc/nginx/sites-available/doorium.ru /etc/nginx/sites-enabled/doorium.ru
 nginx -t
 systemctl reload nginx
+# Reload is asynchronous: wait until the new certificate is served before checking.
+for _ in $(seq 1 20); do
+  if echo | openssl s_client -connect 127.0.0.1:443 -servername doorium.ru 2>/dev/null | openssl x509 -noout -subject 2>/dev/null | grep -q 'CN *= *doorium.ru'; then
+    break
+  fi
+  sleep 1
+done
 
 echo '=== Проверка резерва локально ==='
 for host in doorium.ru crm.doorium.ru; do
