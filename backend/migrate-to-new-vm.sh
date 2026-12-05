@@ -25,6 +25,7 @@ dbcopy() {
   NEWN=$(sudo -u postgres psql -X -d doorium_db -tAc 'SELECT count(*) FROM requests')
   echo "Заявок: старая $OLDN, новая $NEWN"; [[ "$OLDN" == "$NEWN" ]]
 }
+waitapi() { for _ in $(seq 1 30); do curl -fsS --max-time 3 --resolve api.doorium.ru:443:127.0.0.1 -o /dev/null https://api.doorium.ru/health 2>/dev/null && return 0; sleep 1; done; return 1; }
 check() {
   for h in doorium.ru crm.doorium.ru; do curl -fsS --resolve "$h:443:127.0.0.1" -o /dev/null -w "$h: %{http_code}\n" "https://$h/"; done
   curl -fsS --resolve api.doorium.ru:443:127.0.0.1 -w '\n' https://api.doorium.ru/health
@@ -52,7 +53,7 @@ prepare)
   dbcopy
   nginx -t; systemctl enable --now nginx
   systemctl enable doorium-api; systemctl restart doorium-api
-  for _ in $(seq 1 20); do curl -fsS --max-time 3 --resolve api.doorium.ru:443:127.0.0.1 https://api.doorium.ru/health >/dev/null && break; sleep 1; done
+  waitapi || { journalctl -u doorium-api -n 40 --no-pager; systemctl disable --now doorium-api; echo 'API не запустился — пришлите вывод выше.'; exit 1; }
   systemctl disable --now doorium-api   # test copy only; real start happens in cutover
   echo 'Подготовка прошла, API проверен и снова выключен. Старая машина работает. Дальше: bash migrate-to-new-vm.sh cutover' ;;
 cutover)
@@ -61,7 +62,7 @@ cutover)
   pull /var/www/api/uploads 2>/dev/null || true
   dbcopy
   systemctl enable --now doorium-api
-  for _ in $(seq 1 20); do curl -fsS --max-time 3 --resolve api.doorium.ru:443:127.0.0.1 https://api.doorium.ru/health >/dev/null && break; sleep 1; done
+  waitapi
   check
   systemctl enable --now doorium-backup.timer 2>/dev/null || true
   trap - ERR
