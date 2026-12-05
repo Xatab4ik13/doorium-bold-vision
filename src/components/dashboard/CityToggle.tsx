@@ -3,7 +3,7 @@ import { MapPin } from "lucide-react";
 export type CityFilter = "Москва" | "Санкт-Петербург";
 
 interface CityToggleProps {
-  value: CityFilter;
+  value: CityFilter | "all";
   onChange: (city: CityFilter) => void;
 }
 

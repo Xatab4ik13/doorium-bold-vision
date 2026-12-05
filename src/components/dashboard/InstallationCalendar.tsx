@@ -212,7 +212,18 @@ const InstallationCalendar = ({ cityFilter, basePath, viewerRole = "admin" }: In
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [detailRequest, setDetailRequest] = useState<ApiRequest | null>(null);
-  const { requests, loading, updateRequest } = useRequests({ scheduled: true });
+  const monthStart = startOfMonth(currentMonth);
+  const monthEnd = endOfMonth(currentMonth);
+  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
+  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
+  const { requests, loading, updateRequest } = useRequests({
+    scheduled: true,
+    dateField: "agreed_date",
+    dateFrom: format(calStart, "yyyy-MM-dd"),
+    dateTo: format(calEnd, "yyyy-MM-dd"),
+    limit: 1000,
+    notifyOnNew: false,
+  });
   const { getUserName, getByRole } = useUsers();
   const installers = useMemo(() => getByRole("installer"), [getByRole]);
 
@@ -265,11 +276,6 @@ const InstallationCalendar = ({ cityFilter, basePath, viewerRole = "admin" }: In
     const key = format(selectedDate, "yyyy-MM-dd");
     return dataByDate[key] || null;
   }, [selectedDate, dataByDate]);
-
-  const monthStart = startOfMonth(currentMonth);
-  const monthEnd = endOfMonth(currentMonth);
-  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
-  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
 
   const weeks: Date[][] = [];
   let day = calStart;

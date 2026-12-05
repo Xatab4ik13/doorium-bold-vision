@@ -4,15 +4,13 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { statusLabels, statusColors, requestTypeLabels, getStatusLabel, type RequestStatus, type RequestType } from "@/data/mockDashboard";
 import { ClipboardList, Clock, CheckCircle, AlertTriangle, TrendingUp, Loader2, Pause, ChevronRight } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
-import { useRequests, useUsers, type ApiRequest } from "@/hooks/useRequests";
+import { useRequests, useDashboardStats } from "@/hooks/useRequests";
 import { useAuth } from "@/contexts/AuthContext";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { format, subDays, parseISO, startOfDay } from "date-fns";
+import { format, parseISO } from "date-fns";
 import { ru } from "date-fns/locale";
-import { mskDayKey } from "@/lib/formatDate";
 import { useNavigate } from "react-router-dom";
 import OverdueRequestsCard from "@/components/dashboard/OverdueRequestsCard";
-import { computeTopMeasurers } from "@/lib/topMeasurers";
 
 const FUNNEL_STAGES: { status: RequestStatus; fill: string }[] = [
   { status: "new", fill: "hsl(217, 91%, 50%)" },
@@ -23,93 +21,41 @@ const FUNNEL_STAGES: { status: RequestStatus; fill: string }[] = [
   { status: "closed", fill: "hsl(142, 71%, 45%)" },
 ];
 
-const IN_PROGRESS_STATUSES: RequestStatus[] = ["pending", "measurer_assigned", "date_agreed", "measurement_done"];
-const DONE_STATUSES: RequestStatus[] = ["closed"];
 const DAY_NAMES = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
-
-function computeStats(requests: ApiRequest[]) {
-  const total = requests.length;
-  const newCount = requests.filter(r => r.status === "new").length;
-  const pendingCount = requests.filter(r => r.status === "pending").length;
-  const inProgress = requests.filter(r => IN_PROGRESS_STATUSES.includes(r.status as RequestStatus)).length;
-  const completed = requests.filter(r => DONE_STATUSES.includes(r.status as RequestStatus)).length;
-  const reclamations = requests.filter(r => r.type === "reclamation").length;
-  return { total, newCount, pendingCount, inProgress, completed, reclamations };
-}
-
-function computeWeeklyChart(requests: ApiRequest[]) {
-  const today = startOfDay(new Date());
-  const days: { name: string; заявки: number; выполнено: number }[] = [];
-
-  for (let i = 6; i >= 0; i--) {
-    const day = subDays(today, i);
-    const dayStr = format(day, "yyyy-MM-dd");
-    const dayName = DAY_NAMES[day.getDay()];
-    const created = requests.filter(r => mskDayKey(r.created_at) === dayStr).length;
-    const done = requests.filter(r =>
-      DONE_STATUSES.includes(r.status as RequestStatus) &&
-      mskDayKey((r as any).closed_at || r.updated_at) === dayStr
-    ).length;
-    days.push({ name: dayName, заявки: created, выполнено: done });
-  }
-  return days;
-}
-
-function computeFunnel(requests: ApiRequest[]) {
-  const statusOrder: RequestStatus[] = FUNNEL_STAGES.map(s => s.status);
-
-  return FUNNEL_STAGES.map((stage, idx) => {
-    const cumulativeValue = idx === 0 ? requests.length : requests.filter(r => {
-      const rIdx = statusOrder.indexOf(r.status as RequestStatus);
-      return rIdx >= idx;
-    }).length;
-    return { stage: statusLabels[stage.status], value: cumulativeValue, fill: stage.fill };
-  });
-}
-
-function computeTopBy(
-  requests: ApiRequest[],
-  getUserName: (id?: string) => string | undefined,
-  field: "measurer_id" | "installer_id" | "partner_id",
-  role: string
-) {
-  const counts: Record<string, { name: string; role: string; completed: number }> = {};
-
-  requests.forEach(r => {
-    if (!DONE_STATUSES.includes(r.status as RequestStatus)) return;
-    const id = r[field];
-    if (!id) return;
-    const name = getUserName(id) || id;
-    if (!counts[id]) counts[id] = { name, role, completed: 0 };
-    counts[id].completed++;
-  });
-
-  return Object.values(counts).sort((a, b) => b.completed - a.completed).slice(0, 5);
-}
 
 const AdminDashboard = () => {
   const isMobile = useIsMobile();
   const { user } = useAuth();
-  const { requests, loading } = useRequests();
-  const { getUserName } = useUsers();
+  const { requests: recentRequests, loading: recentLoading } = useRequests({ limit: 6, pollInterval: 60000, notifyOnNew: false });
+  const { requests: overdueRequests } = useRequests({ quick: "overdue", limit: 1000, pollInterval: 60000, notifyOnNew: false });
+  const { data: dashboard, loading: statsLoading } = useDashboardStats();
   const navigate = useNavigate();
 
   useEffect(() => { document.title = "Админ-панель — Doorium Service"; }, []);
 
-  const stats = useMemo(() => computeStats(requests), [requests]);
-  const chartData = useMemo(() => computeWeeklyChart(requests), [requests]);
-  const funnelData = useMemo(() => computeFunnel(requests), [requests]);
-  const topInstallers = useMemo(() => computeTopBy(requests, getUserName, "installer_id", "Монтажник"), [requests, getUserName]);
-  const topMeasurers = useMemo(() => computeTopMeasurers(requests, getUserName), [requests, getUserName]);
-  const topPartners = useMemo(() => computeTopBy(requests, getUserName, "partner_id", "Партнёр"), [requests, getUserName]);
+  const loading = recentLoading || statsLoading;
+  const stats = dashboard?.stats || { total: 0, newCount: 0, pendingCount: 0, inProgress: 0, completed: 0, reclamations: 0 };
+  const chartData = useMemo(() => (dashboard?.weekly || []).map((day) => ({
+    name: DAY_NAMES[new Date(`${day.date}T12:00:00`).getDay()],
+    заявки: day.created,
+    выполнено: day.done,
+  })), [dashboard]);
+  const funnelData = useMemo(() => FUNNEL_STAGES.map((stage) => ({
+    stage: statusLabels[stage.status],
+    value: dashboard?.funnel.find((item) => item.status === stage.status)?.value || 0,
+    fill: stage.fill,
+  })), [dashboard]);
+  const topInstallers = dashboard?.topInstallers || [];
+  const topMeasurers = dashboard?.topMeasurers || [];
+  const topPartners = dashboard?.topPartners || [];
 
   const statCards = [
-    { label: "Всего заявок", value: stats.total, icon: <ClipboardList size={20} />, color: "text-blue-600 bg-blue-50", onClick: () => navigate("/admin/requests") },
-    { label: "Новые", value: stats.newCount, icon: <Clock size={20} />, color: "text-amber-600 bg-amber-50", onClick: () => navigate("/admin/requests?quick=new") },
-    { label: "В ожидании", value: stats.pendingCount, icon: <Pause size={20} />, color: "text-yellow-600 bg-yellow-50", onClick: () => navigate("/admin/requests?quick=pending") },
-    { label: "В работе", value: stats.inProgress, icon: <TrendingUp size={20} />, color: "text-purple-600 bg-purple-50", onClick: () => navigate("/admin/requests?quick=in_progress") },
-    { label: "Выполнено", value: stats.completed, icon: <CheckCircle size={20} />, color: "text-green-600 bg-green-50", onClick: () => navigate("/admin/requests?quick=closed") },
-    { label: "Рекламации", value: stats.reclamations, icon: <AlertTriangle size={20} />, color: "text-red-600 bg-red-50", onClick: () => navigate("/admin/requests?quick=reclamation") },
+    { label: "Всего заявок", value: stats.total, icon: <ClipboardList size={20} />, color: "text-blue-600 bg-blue-50", onClick: () => navigate("/admin/requests?city=all") },
+    { label: "Новые", value: stats.newCount, icon: <Clock size={20} />, color: "text-amber-600 bg-amber-50", onClick: () => navigate("/admin/requests?city=all&quick=new") },
+    { label: "В ожидании", value: stats.pendingCount, icon: <Pause size={20} />, color: "text-yellow-600 bg-yellow-50", onClick: () => navigate("/admin/requests?city=all&quick=pending") },
+    { label: "В работе", value: stats.inProgress, icon: <TrendingUp size={20} />, color: "text-purple-600 bg-purple-50", onClick: () => navigate("/admin/requests?city=all&quick=in_progress") },
+    { label: "Выполнено", value: stats.completed, icon: <CheckCircle size={20} />, color: "text-green-600 bg-green-50", onClick: () => navigate("/admin/requests?city=all&quick=closed") },
+    { label: "Рекламации", value: stats.reclamations, icon: <AlertTriangle size={20} />, color: "text-red-600 bg-red-50", onClick: () => navigate("/admin/requests?city=all&quick=reclamation") },
   ];
 
   if (loading) {
@@ -143,7 +89,7 @@ const AdminDashboard = () => {
         </div>
 
         {/* Overdue installations & reclamations (>5 days not closed) */}
-        <OverdueRequestsCard requests={requests} onOpenRequest={(r) => navigate(`/admin/requests?open=${r.id}`)} />
+        <OverdueRequestsCard requests={overdueRequests} onOpenRequest={(r) => navigate(`/admin/requests?open=${r.id}`)} />
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Weekly chart */}
@@ -238,7 +184,7 @@ const AdminDashboard = () => {
             <CardContent>
               {isMobile ? (
                 <div className="space-y-2">
-                  {requests.slice(0, 6).map((r) => (
+                  {recentRequests.map((r) => (
                     <div
                       key={r.id}
                       onClick={() => navigate("/admin/requests")}
@@ -275,7 +221,7 @@ const AdminDashboard = () => {
                       </tr>
                     </thead>
                     <tbody>
-                      {requests.slice(0, 6).map((r) => (
+                      {recentRequests.map((r) => (
                         <tr key={r.id} className="border-b border-border last:border-0">
                           <td className="py-2.5 pr-4 font-mono text-xs">{r.number}</td>
                           <td className="py-2.5 pr-4">{r.client_name}</td>

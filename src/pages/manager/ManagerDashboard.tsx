@@ -32,7 +32,8 @@ const ManagerDashboard = () => {
   const [filters, setFilters] = useState<FilterState>({ ...defaultFilters, city: "Москва" });
   const [quickFilter, setQuickFilter] = useState("all");
   const { requests, total, page, totalPages, limit, counts, loading, setPage, refetch } = usePaginatedRequests(filters, { quickFilter });
-  const { requests: allRequests, createRequest, updateRequest } = useRequests();
+  const { createRequest, updateRequest } = useRequests({ autoFetch: false });
+  const { requests: overdueRequests } = useRequests({ quick: "overdue", limit: 1000, pollInterval: 60000, notifyOnNew: false });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
   const [showCreate, setShowCreate] = useState(false);
 
@@ -74,7 +75,7 @@ const ManagerDashboard = () => {
         </div>
 
         {/* Overdue installations & reclamations (>5 days not closed) */}
-        <OverdueRequestsCard requests={allRequests} onOpenRequest={(r) => setSelectedRequest(r)} />
+        <OverdueRequestsCard requests={overdueRequests} onOpenRequest={(r) => setSelectedRequest(r)} />
 
         {/* Quick filters */}
         <div className="flex flex-wrap gap-2">

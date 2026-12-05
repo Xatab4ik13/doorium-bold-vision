@@ -30,10 +30,21 @@ interface PersonalCalendarProps {
 const PersonalCalendar = ({ role }: PersonalCalendarProps) => {
   const isMobile = useIsMobile();
   const { user } = useAuth();
-  const { requests, loading } = useRequests();
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
+  const monthStart = startOfMonth(currentMonth);
+  const monthEnd = endOfMonth(currentMonth);
+  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
+  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
+  const { requests, loading } = useRequests({
+    scheduled: true,
+    dateField: "agreed_date",
+    dateFrom: format(calStart, "yyyy-MM-dd"),
+    dateTo: format(calEnd, "yyyy-MM-dd"),
+    limit: 1000,
+    notifyOnNew: false,
+  });
 
   const myRequests = useMemo(() => {
     return requests.filter((r) => r.agreed_date && ACTIVE_STATUSES.includes(r.status));
@@ -53,11 +64,6 @@ const PersonalCalendar = ({ role }: PersonalCalendarProps) => {
     if (!selectedDate) return [];
     return dataByDate[format(selectedDate, "yyyy-MM-dd")] || [];
   }, [selectedDate, dataByDate]);
-
-  const monthStart = startOfMonth(currentMonth);
-  const monthEnd = endOfMonth(currentMonth);
-  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
-  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
 
   const weeks: Date[][] = [];
   let day = calStart;

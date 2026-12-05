@@ -28,7 +28,8 @@ const AdminRequests = () => {
   const [searchParams] = useSearchParams();
   const quickFromUrl = searchParams.get("quick") || undefined;
   const searchFromUrl = searchParams.get("search") || "";
-  const [city, setCity] = useState<CityFilter>("Москва");
+  const initialCity = searchParams.get("city") === "all" ? "all" : "Москва";
+  const [city, setCity] = useState<CityFilter | "all">(initialCity);
 
   // Map quick filter to status filter so UI reflects the active filter
   const quickToStatus: Record<string, string> = {
@@ -41,17 +42,28 @@ const AdminRequests = () => {
   const initialStatus = quickFromUrl && quickToStatus[quickFromUrl] ? quickToStatus[quickFromUrl] : "all";
   const initialType = quickFromUrl === "reclamation" ? "reclamation" : "all";
 
-  const [filters, setFilters] = useState<FilterState>({ ...defaultFilters, city: "Москва", search: searchFromUrl, status: initialStatus, type: initialType });
+  const [filters, setFilters] = useState<FilterState>({ ...defaultFilters, city: initialCity, search: searchFromUrl, status: initialStatus, type: initialType });
   const { requests, total, page, totalPages, limit, loading, setPage, refetch } = usePaginatedRequests(filters, { quickFilter: quickFromUrl === "in_progress" ? quickFromUrl : undefined });
-  const { requests: allRequests, createRequest, deleteRequest, updateRequest } = useRequests();
+  const { createRequest, deleteRequest, updateRequest } = useRequests({ autoFetch: false });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
   const openFromUrl = searchParams.get("open");
   const [openedFromUrl, setOpenedFromUrl] = useState(false);
   useEffect(() => {
     if (!openFromUrl || openedFromUrl) return;
-    const found = allRequests.find((r) => String(r.id) === openFromUrl);
-    if (found) { setSelectedRequest(found); setOpenedFromUrl(true); }
-  }, [openFromUrl, openedFromUrl, allRequests]);
+    let cancelled = false;
+    api<ApiRequest>(`/api/requests/${openFromUrl}`, { auth: true })
+      .then((found) => {
+        if (cancelled) return;
+        setSelectedRequest(found);
+        setOpenedFromUrl(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        toast.error(err.message || "Заявка не найдена");
+        setOpenedFromUrl(true);
+      });
+    return () => { cancelled = true; };
+  }, [openFromUrl, openedFromUrl]);
   const [showCreate, setShowCreate] = useState(false);
 
   useEffect(() => { document.title = "Заявки — Админ-панель"; }, []);

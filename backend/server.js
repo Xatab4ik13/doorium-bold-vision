@@ -11,6 +11,7 @@ const multer = require('multer');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
+const { computeTopMeasurers } = require('./topMeasurers');
 
 // === Нормализация телефона ===
 function normalizePhone(phone) {
@@ -522,6 +523,18 @@ app.post('/api/upload/reclamation', upload.single('file'), async (req, res) => {
 });
 
 // === Requests ===
+function appendRequestAccess(user, conds, params) {
+  const idx = params.length + 1;
+  if (user.role === 'partner') {
+    conds.push(`partner_id = $${idx}`); params.push(user.id);
+  } else if (user.role === 'measurer') {
+    conds.push(`measurer_id = $${idx}`); params.push(user.id);
+  } else if (user.role === 'installer') {
+    conds.push(`(installer_id = $${idx} OR installer_2_id = $${idx} OR installer_3_id = $${idx} OR installer_4_id = $${idx})`);
+    params.push(user.id);
+  }
+}
+
 app.get('/api/requests', auth, async (req, res) => {
   try {
     const {
@@ -536,13 +549,8 @@ app.get('/api/requests', auth, async (req, res) => {
     const params = [];
     let idx = 1;
 
-    if (req.user.role === 'partner') {
-      conds.push(`partner_id = $${idx++}`); params.push(req.user.id);
-    } else if (req.user.role === 'measurer') {
-      conds.push(`measurer_id = $${idx++}`); params.push(req.user.id);
-    } else if (req.user.role === 'installer') {
-      conds.push(`(installer_id = $${idx} OR installer_2_id = $${idx} OR installer_3_id = $${idx} OR installer_4_id = $${idx})`); params.push(req.user.id); idx++;
-    }
+    appendRequestAccess(req.user, conds, params);
+    idx = params.length + 1;
 
     const baseConds = [...conds];
     const baseParams = [...params];
@@ -567,7 +575,7 @@ app.get('/api/requests', auth, async (req, res) => {
       ? (hasClosedAtColumn ? 'closed_at' : 'updated_at')
       : requestedDateField;
     if (date_from) { conds.push(`${dateCol} >= $${idx++}`); params.push(date_from); }
-    if (date_to) { conds.push(`${dateCol} <= $${idx++}::date + interval '1 day'`); params.push(date_to); }
+    if (date_to) { conds.push(`${dateCol} < $${idx++}::date + interval '1 day'`); params.push(date_to); }
 
     const scheduledQuery = req.query.scheduled === '1';
     if (scheduledQuery) conds.push(`agreed_date IS NOT NULL`);
@@ -576,6 +584,11 @@ app.get('/api/requests', auth, async (req, res) => {
     else if (quick === 'in_progress') conds.push(`status NOT IN ('new','closed','cancelled')`);
     else if (quick === 'pending') conds.push(`status = 'pending'`);
     else if (quick === 'reclamation') conds.push(`type = 'reclamation'`);
+    else if (quick === 'overdue') {
+      conds.push(`type IN ('installation','reclamation')`);
+      conds.push(`status NOT IN ('closed','cancelled','client_refused','pending')`);
+      conds.push(`(created_at AT TIME ZONE 'Europe/Moscow')::date < ((NOW() AT TIME ZONE 'Europe/Moscow')::date - 5)`);
+    }
 
     const where = conds.length ? 'WHERE ' + conds.join(' AND ') : '';
     const baseWhere = baseConds.length ? 'WHERE ' + baseConds.join(' AND ') : '';
@@ -585,10 +598,8 @@ app.get('/api/requests', auth, async (req, res) => {
       ? (hasClosedAtColumn ? 'closed_at' : 'updated_at')
       : requestedDateField;
     const orderBy = `ORDER BY ${sortCol} DESC NULLS LAST, created_at DESC`;
-    const dataQuery = scheduledQuery
-      ? `SELECT * FROM requests ${where} ${orderBy}`
-      : `SELECT * FROM requests ${where} ${orderBy} LIMIT $${idx} OFFSET $${idx+1}`;
-    const dataParams = scheduledQuery ? params : [...params, parseInt(limit), offset];
+    const dataQuery = `SELECT * FROM requests ${where} ${orderBy} LIMIT $${idx} OFFSET $${idx+1}`;
+    const dataParams = [...params, parseInt(limit), offset];
     const [dataRes, countRes, countsRes] = await Promise.all([
       pool.query(dataQuery, dataParams),
       pool.query(`SELECT COUNT(*)::int as total FROM requests ${where}`, params),
@@ -620,6 +631,117 @@ app.get('/api/requests', auth, async (req, res) => {
   } catch (err) {
     console.error('Get requests error:', err);
     res.status(500).json({ error: 'Ошибка загрузки заявок' });
+  }
+});
+
+// Aggregated dashboard data: no request rows and no Cartesian joins.
+app.get('/api/requests/dashboard-stats', auth, async (req, res) => {
+  if (!['admin', 'manager'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Доступ запрещён' });
+  }
+  try {
+    const closedColumn = hasClosedAtColumn ? 'closed_at' : 'updated_at';
+    const [statsRes, weeklyRes, funnelRes, installersRes, measurersRes, partnersRes] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE status = 'new')::int AS "newCount",
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS "pendingCount",
+          COUNT(*) FILTER (WHERE status IN ('pending','measurer_assigned','date_agreed','measurement_done'))::int AS "inProgress",
+          COUNT(*) FILTER (WHERE status = 'closed')::int AS completed,
+          COUNT(*) FILTER (WHERE type = 'reclamation')::int AS reclamations
+        FROM requests
+      `),
+      pool.query(`
+        WITH days AS (
+          SELECT generate_series(
+            ((NOW() AT TIME ZONE 'Europe/Moscow')::date - 6),
+            (NOW() AT TIME ZONE 'Europe/Moscow')::date,
+            interval '1 day'
+          )::date AS day
+        )
+        SELECT
+          to_char(days.day, 'YYYY-MM-DD') AS date,
+          (SELECT COUNT(*)::int FROM requests r
+            WHERE (r.created_at AT TIME ZONE 'Europe/Moscow')::date = days.day) AS created,
+          (SELECT COUNT(*)::int FROM requests r
+            WHERE r.status = 'closed'
+              AND (COALESCE(r.${closedColumn}, r.updated_at) AT TIME ZONE 'Europe/Moscow')::date = days.day) AS done
+        FROM days
+        ORDER BY days.day
+      `),
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS new,
+          COUNT(*) FILTER (WHERE status IN ('pending','measurer_assigned','date_agreed','measurement_done','closed'))::int AS pending,
+          COUNT(*) FILTER (WHERE status IN ('measurer_assigned','date_agreed','measurement_done','closed'))::int AS measurer_assigned,
+          COUNT(*) FILTER (WHERE status IN ('date_agreed','measurement_done','closed'))::int AS date_agreed,
+          COUNT(*) FILTER (WHERE status IN ('measurement_done','closed'))::int AS measurement_done,
+          COUNT(*) FILTER (WHERE status = 'closed')::int AS closed
+        FROM requests
+      `),
+      pool.query(`
+        SELECT r.installer_id AS id, COALESCE(u.name, r.installer_id::text) AS name,
+          'Монтажник' AS role, COUNT(*)::int AS completed
+        FROM requests r
+        LEFT JOIN users u ON u.id = r.installer_id
+        WHERE r.status = 'closed' AND r.installer_id IS NOT NULL
+        GROUP BY r.installer_id, u.name
+        ORDER BY completed DESC, name
+        LIMIT 5
+      `),
+      pool.query(`
+        SELECT r.measurer_id, COALESCE(u.name, r.measurer_id::text) AS name, r.type, r.status
+        FROM requests r
+        LEFT JOIN users u ON u.id = r.measurer_id
+        WHERE r.type = 'measurement' AND r.status IN ('measurement_done','closed') AND r.measurer_id IS NOT NULL
+      `),
+      pool.query(`
+        SELECT r.partner_id AS id, COALESCE(u.name, r.partner_id::text) AS name,
+          'Партнёр' AS role, COUNT(*)::int AS completed
+        FROM requests r
+        LEFT JOIN users u ON u.id = r.partner_id
+        WHERE r.status = 'closed' AND r.partner_id IS NOT NULL
+        GROUP BY r.partner_id, u.name
+        ORDER BY completed DESC, name
+        LIMIT 5
+      `),
+    ]);
+
+    const funnelRow = funnelRes.rows[0] || {};
+    res.json({
+      stats: statsRes.rows[0],
+      weekly: weeklyRes.rows,
+      funnel: ['new', 'pending', 'measurer_assigned', 'date_agreed', 'measurement_done', 'closed']
+        .map((status) => ({ status, value: funnelRow[status] || 0 })),
+      topInstallers: installersRes.rows,
+      topMeasurers: computeTopMeasurers(measurersRes.rows),
+      topPartners: partnersRes.rows,
+    });
+  } catch (err) {
+    console.error('Dashboard stats error:', err);
+    res.status(500).json({ error: 'Ошибка загрузки статистики' });
+  }
+});
+
+// One request by id with the same role restrictions as the list endpoint.
+app.get('/api/requests/:id', auth, async (req, res) => {
+  try {
+    const conds = ['r.id = $1'];
+    const params = [req.params.id];
+    appendRequestAccess(req.user, conds, params);
+    const { rows } = await pool.query(
+      `SELECT r.*, p.name AS partner_name, p.phone AS partner_phone
+       FROM requests r
+       LEFT JOIN users p ON p.id = r.partner_id
+       WHERE ${conds.join(' AND ')}`,
+      params
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error('Get request error:', err);
+    res.status(500).json({ error: 'Ошибка загрузки заявки' });
   }
 });
 

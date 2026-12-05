@@ -25,8 +25,8 @@ export function usePaginatedRequests(filters: FilterState, options: UsePaginated
   const [result, setResult] = useState<PaginatedResponse>({ data: [], total: 0, page: 1, limit });
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
-  const pollRef = useRef<ReturnType<typeof setInterval>>();
   const prevTotalRef = useRef<number | null>(null);
+  const requestSeqRef = useRef(0);
 
   const buildQuery = useCallback(() => {
     const params = new URLSearchParams();
@@ -48,10 +48,12 @@ export function usePaginatedRequests(filters: FilterState, options: UsePaginated
   }, [page, limit, filters, quickFilter]);
 
   const fetchRequests = useCallback(async (silent = false) => {
+    const requestSeq = ++requestSeqRef.current;
     try {
       if (!silent) setLoading(true);
       const query = buildQuery();
       const raw = await api<PaginatedResponse | ApiRequest[]>(`/api/requests?${query}`, { auth: true });
+      if (requestSeq !== requestSeqRef.current) return;
 
       // Backwards compatibility: if API returns flat array, wrap it
       let response: PaginatedResponse;
@@ -125,9 +127,9 @@ export function usePaginatedRequests(filters: FilterState, options: UsePaginated
 
       setResult(response);
     } catch (err: any) {
-      if (!silent) toast.error(err.message || "Ошибка загрузки заявок");
+      if (requestSeq === requestSeqRef.current && !silent) toast.error(err.message || "Ошибка загрузки заявок");
     } finally {
-      setLoading(false);
+      if (requestSeq === requestSeqRef.current) setLoading(false);
     }
   }, [buildQuery, page, limit, filters, quickFilter]);
 
@@ -139,8 +141,18 @@ export function usePaginatedRequests(filters: FilterState, options: UsePaginated
 
   useEffect(() => {
     fetchRequests();
-    pollRef.current = setInterval(() => fetchRequests(true), POLL_INTERVAL);
-    return () => { if (pollRef.current) clearInterval(pollRef.current); };
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") fetchRequests(true);
+    }, POLL_INTERVAL);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") fetchRequests(true);
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      requestSeqRef.current += 1;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [fetchRequests]);
 
   const totalPages = Math.max(1, Math.ceil(result.total / limit));

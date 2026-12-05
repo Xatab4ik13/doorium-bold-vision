@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull and verify Doorium PostgreSQL backup from Yandex
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/doorium-backup-pull.sh

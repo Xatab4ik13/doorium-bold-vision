@@ -56,25 +56,76 @@ export interface ApiUser {
   active: boolean;
 }
 
-const POLL_INTERVAL = 10000; // 10 seconds
+export interface DashboardTopEntry {
+  id: string;
+  name: string;
+  role: string;
+  completed: number;
+}
+
+export interface DashboardStatsResponse {
+  stats: {
+    total: number;
+    newCount: number;
+    pendingCount: number;
+    inProgress: number;
+    completed: number;
+    reclamations: number;
+  };
+  weekly: { date: string; created: number; done: number }[];
+  funnel: { status: string; value: number }[];
+  topInstallers: DashboardTopEntry[];
+  topMeasurers: DashboardTopEntry[];
+  topPartners: DashboardTopEntry[];
+}
+
+const POLL_INTERVAL = 10000;
 const FULL_FETCH_LIMIT = 10000;
 
-export function useRequests(options?: { scheduled?: boolean }) {
-  const scheduled = options?.scheduled ?? false;
+interface UseRequestsOptions {
+  scheduled?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
+  dateField?: "created_at" | "closed_at" | "agreed_date";
+  limit?: number;
+  quick?: string;
+  pollInterval?: number | null;
+  autoFetch?: boolean;
+  notifyOnNew?: boolean;
+}
+
+export function useRequests(options: UseRequestsOptions = {}) {
+  const {
+    scheduled = false,
+    dateFrom,
+    dateTo,
+    dateField,
+    limit = FULL_FETCH_LIMIT,
+    quick,
+    pollInterval = POLL_INTERVAL,
+    autoFetch = true,
+    notifyOnNew = true,
+  } = options;
   const [requests, setRequests] = useState<ApiRequest[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(autoFetch);
   const prevCountRef = useRef<number | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval>>();
+  const requestSeqRef = useRef(0);
 
   const fetchRequests = useCallback(async (silent = false) => {
+    const requestSeq = ++requestSeqRef.current;
     try {
       if (!silent) setLoading(true);
-      const query = scheduled ? `scheduled=1&limit=${FULL_FETCH_LIMIT}` : `page=1&limit=${FULL_FETCH_LIMIT}`;
-      const response = await api<ApiRequest[] | { data: ApiRequest[] }>(`/api/requests?${query}`, { auth: true });
+      const params = new URLSearchParams({ page: "1", limit: String(limit) });
+      if (scheduled) params.set("scheduled", "1");
+      if (dateFrom) params.set("date_from", dateFrom);
+      if (dateTo) params.set("date_to", dateTo);
+      if (dateField) params.set("date_field", dateField);
+      if (quick) params.set("quick", quick);
+      const response = await api<ApiRequest[] | { data: ApiRequest[] }>(`/api/requests?${params.toString()}`, { auth: true });
+      if (requestSeq !== requestSeqRef.current) return;
       const data = Array.isArray(response) ? response : response.data;
-      
-      // Notify about new requests
-      if (prevCountRef.current !== null && data.length > prevCountRef.current) {
+
+      if (notifyOnNew && prevCountRef.current !== null && data.length > prevCountRef.current) {
         const newCount = data.length - prevCountRef.current;
         toast.info(`🔔 ${newCount === 1 ? 'Новая заявка!' : `Новых заявок: ${newCount}`}`, {
           duration: 5000,
@@ -82,20 +133,37 @@ export function useRequests(options?: { scheduled?: boolean }) {
         });
       }
       prevCountRef.current = data.length;
-      
       setRequests(data);
     } catch (err: any) {
-      if (!silent) toast.error(err.message || "Ошибка загрузки заявок");
+      if (requestSeq === requestSeqRef.current && !silent) toast.error(err.message || "Ошибка загрузки заявок");
     } finally {
-      setLoading(false);
+      if (requestSeq === requestSeqRef.current) setLoading(false);
     }
-  }, [scheduled]);
+  }, [scheduled, dateFrom, dateTo, dateField, limit, quick, notifyOnNew]);
 
   useEffect(() => {
+    if (!autoFetch) {
+      setLoading(false);
+      return;
+    }
+
     fetchRequests();
-    pollRef.current = setInterval(() => fetchRequests(true), POLL_INTERVAL);
-    return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, [fetchRequests]);
+    const timer = pollInterval && pollInterval > 0
+      ? setInterval(() => {
+          if (document.visibilityState === "visible") fetchRequests(true);
+        }, pollInterval)
+      : null;
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") fetchRequests(true);
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      requestSeqRef.current += 1;
+      if (timer) clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [fetchRequests, pollInterval, autoFetch]);
 
   const updateRequest = useCallback(async (id: string, updates: Partial<ApiRequest>) => {
     try {
@@ -138,7 +206,7 @@ export function useRequests(options?: { scheduled?: boolean }) {
   const deleteRequest = useCallback(async (id: string) => {
     try {
       await api(`/api/requests/${id}`, { method: "DELETE", auth: true });
-      setRequests(prev => prev.filter(r => r.id !== id));
+      setRequests(prev => prev.filter((r) => r.id !== id));
       prevCountRef.current = (prevCountRef.current || 0) - 1;
     } catch (err: any) {
       toast.error(err.message || "Ошибка удаления");
@@ -149,6 +217,45 @@ export function useRequests(options?: { scheduled?: boolean }) {
   return { requests, loading, fetchRequests, updateRequest, createRequest, deleteRequest, setRequests };
 }
 
+export function useDashboardStats(pollInterval = 60000) {
+  const [data, setData] = useState<DashboardStatsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const requestSeqRef = useRef(0);
+
+  const fetchStats = useCallback(async (silent = false) => {
+    const requestSeq = ++requestSeqRef.current;
+    try {
+      if (!silent) setLoading(true);
+      const response = await api<DashboardStatsResponse>("/api/requests/dashboard-stats", { auth: true });
+      if (requestSeq === requestSeqRef.current) setData(response);
+    } catch (err: any) {
+      if (requestSeq === requestSeqRef.current && !silent) toast.error(err.message || "Ошибка загрузки статистики");
+    } finally {
+      if (requestSeq === requestSeqRef.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchStats();
+    const timer = pollInterval > 0
+      ? setInterval(() => {
+          if (document.visibilityState === "visible") fetchStats(true);
+        }, pollInterval)
+      : null;
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") fetchStats(true);
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      requestSeqRef.current += 1;
+      if (timer) clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [fetchStats, pollInterval]);
+
+  return { data, loading, refetch: fetchStats };
+}
+
 export function useUsers(skip = false) {
   const [users, setUsers] = useState<ApiUser[]>([]);
   const [loading, setLoading] = useState(!skip);
@@ -157,22 +264,22 @@ export function useUsers(skip = false) {
     if (skip) return;
     api<ApiUser[]>("/api/users", { auth: true })
       .then(setUsers)
-      .catch(() => {}) // silently fail for roles without access
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, [skip]);
 
   const getUserName = useCallback((id?: string) => {
     if (!id) return undefined;
-    return users.find(u => u.id === id)?.name;
+    return users.find((u) => u.id === id)?.name;
   }, [users]);
 
   const getUser = useCallback((id?: string) => {
     if (!id) return undefined;
-    return users.find(u => u.id === id);
+    return users.find((u) => u.id === id);
   }, [users]);
 
   const getByRole = useCallback((role: string) => {
-    return users.filter(u => u.role === role && u.active);
+    return users.filter((u) => u.role === role && u.active);
   }, [users]);
 
   return { users, loading, getUserName, getUser, getByRole };

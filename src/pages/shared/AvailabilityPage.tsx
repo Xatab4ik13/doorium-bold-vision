@@ -74,7 +74,7 @@ const AvailabilityPage = ({ role }: Props) => {
   const [popup, setPopup] = useState<{ userId: string; day: string } | null>(null);
   const [openRequest, setOpenRequest] = useState<ApiRequest | null>(null);
 
-  const { updateRequest, deleteRequest, requests: allRequests, fetchRequests } = useRequests();
+  const { updateRequest, deleteRequest } = useRequests({ autoFetch: false });
 
   const load = useCallback(async () => {
     try {
@@ -185,13 +185,13 @@ const AvailabilityPage = ({ role }: Props) => {
     };
   }, [popup, data]);
 
-  const openRequestFromList = (id: string) => {
-    const full = allRequests.find((r) => r.id === id);
-    if (full) {
+  const openRequestFromList = async (id: string) => {
+    try {
+      const full = await api<ApiRequest>(`/api/requests/${id}`, { auth: true });
       setOpenRequest(full);
       setPopup(null);
-    } else {
-      toast.error("Заявка не найдена в текущей выгрузке");
+    } catch (err: any) {
+      toast.error(err.message || "Заявка не найдена");
     }
   };
 
@@ -530,8 +530,8 @@ const AvailabilityPage = ({ role }: Props) => {
           request={openRequest}
           onClose={() => setOpenRequest(null)}
           onSave={async (id, updates) => {
-            await updateRequest(id, updates);
-            await fetchRequests(true);
+            const updated = await updateRequest(id, updates);
+            setOpenRequest((prev) => prev ? { ...prev, ...updated } : null);
             await load();
           }}
           onDelete={async (id) => {
