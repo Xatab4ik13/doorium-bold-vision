@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, type ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
+import { unsubscribeWebPush } from "@/lib/webPush";
 
 interface User {
   id: string;
@@ -38,6 +38,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   };
 
   const logout = () => {
+    void unsubscribeWebPush().catch(() => {});
     localStorage.removeItem("token");
     localStorage.removeItem("user");
     localStorage.removeItem("device_token");

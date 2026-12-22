@@ -26,7 +26,7 @@ function harness(results = [{ ok: true, data: {} }]) {
     },
     pool: { query: async (sql) => { queries.push(sql); return { rows: [request] }; } },
   });
-  vm.runInContext(`${extractFunction('buildBridgeUpdate')}\nasync ${extractFunction('bridgeAutoSync')}`, context);
+  vm.runInContext(`${extractFunction('buildBridgeUpdate')}\n${extractFunction('bridgePayload')}\nasync ${extractFunction('bridgeAutoSync')}`, context);
   return { context, calls, queries, errors, request };
 }
 
@@ -77,7 +77,7 @@ test('unavailable direct endpoint still allows legacy delivery of notes', async 
 
 test('local save starts bridge delivery before awaiting notifications', async () => {
   const start = source.indexOf("app.put('/api/requests/:id'");
-  const end = source.indexOf('\n});', start) + 4;
+  const end = source.indexOf('\n}));', start) + 5;
   const route = source.slice(start, end);
   let handler;
   const events = [];
@@ -87,15 +87,25 @@ test('local save starts bridge delivery before awaiting notifications', async ()
     console: { info() {}, error() {} },
     app: { put: (path, ...handlers) => { handler = handlers.at(-1); } }, auth() {},
     hasClosedAtColumn: false,
+    ...require('./requestAccess'),
     isValidTransition: () => true,
     pool: { query: async () => ({ rows: [++reads === 1 ? original : { ...original, measurer_id: 'worker', notes: 'Новая заметка' }] }) },
     bridgeAutoSync: async () => { events.push('bridge'); },
-    notifyUserById: async () => { events.push('notification'); throw new Error('Notification unavailable'); },
+    publishUpdate: () => { events.push('notification'); },
     SITE_URL: 'https://local.invalid',
   });
-  vm.runInContext(route, context);
+  const sync = require('./syncGuard');
+  context.pool.connect = async () => ({
+    query(sql, params) {
+      if (sql === 'COMMIT') events.push('commit');
+      return /^(BEGIN|ROLLBACK|COMMIT)$/.test(sql) ? {} : context.pool.query(sql, params);
+    },
+    release() {},
+  });
+  Object.assign(context, sync, { syncWrite: sync.createSyncWriter(context.pool) });
+  vm.runInContext(extractFunction('appendRequestAccess') + '\n' + route, context);
   await handler({ params: { id: 'local-id' }, user: { role: 'manager' }, body: { notes: 'Новая заметка', measurer_id: 'worker' } }, {
     status: () => ({ json() {} }), json() {},
   });
-  assert.deepEqual(events, ['bridge', 'notification']);
+  assert.deepEqual(events, ['commit', 'bridge', 'notification']);
 });

@@ -175,6 +175,7 @@ const ContactForm = () => {
             </div>
             <div>
               <AddressInput
+                publicForm
                 value={form.address || ""}
                 onChange={(val) => update("address", val)}
                 city={form.city}

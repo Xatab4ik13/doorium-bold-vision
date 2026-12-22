@@ -1,3 +1,4 @@
+import { useHighlightedRequest } from "@/hooks/useHighlightedRequest";
 import { useEffect, useState } from "react";
 import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
@@ -35,6 +36,7 @@ const ManagerDashboard = () => {
   const { createRequest, updateRequest } = useRequests({ autoFetch: false });
   const { requests: overdueRequests } = useRequests({ quick: "overdue", limit: 1000, pollInterval: 60000, notifyOnNew: false });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
+  useHighlightedRequest(selectedRequest?.id, setSelectedRequest, loading, "open");
   const [showCreate, setShowCreate] = useState(false);
 
   useEffect(() => { document.title = "Заявки — Менеджер"; }, []);

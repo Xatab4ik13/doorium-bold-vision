@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { statusLabels, statusColors, requestTypeLabels, type RequestStatus } from "@/data/mockDashboard";
@@ -9,6 +9,8 @@ import { uploadFile, fileUrl } from "@/lib/api";
 import { toast } from "sonner";
 import { useIsMobile } from "@/hooks/use-mobile";
 import Pagination from "@/components/dashboard/Pagination";
+import RequestComments from "@/components/dashboard/RequestComments";
+import { useHighlightedRequest } from "@/hooks/useHighlightedRequest";
 
 const InstallerDashboard = () => {
   const { user } = useAuth();
@@ -31,7 +33,7 @@ const InstallerDashboard = () => {
 
   useEffect(() => { document.title = "Мои заявки — Монтажник"; }, []);
 
-  const handleSelectRequest = (r: ApiRequest) => {
+  const handleSelectRequest = useCallback((r: ApiRequest) => {
     setSelected(r);
     setDoorsInstalled("");
     setHardwareInstalled("");
@@ -43,7 +45,9 @@ const InstallerDashboard = () => {
     setDateConfirmed(!!r.agreed_date);
     setRescheduleOpen(false);
     setRescheduleComment("");
-  };
+  }, []);
+
+  const detailRef = useHighlightedRequest(selected?.id, handleSelectRequest, loading);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -96,6 +100,7 @@ const InstallerDashboard = () => {
     } catch {}
   };
 
+  const canReport = selected && !["closed", "cancelled"].includes(selected.status);
   const isReclamation = selected?.type === "reclamation";
   const isComplete = dateConfirmed && doorsInstalled.trim() && (isReclamation || hardwareInstalled.trim()) && clientAccepted && uploadedFiles.length > 0;
 
@@ -193,7 +198,7 @@ const InstallerDashboard = () => {
                   <CheckCircle2 size={16} className="text-green-600" /> Выполнено
                 </h2>
                 {doneRequests.map((r) => (
-                  <Card key={r.id} className="border-l-4 border-l-green-400 opacity-70">
+                  <Card key={r.id} onClick={() => handleSelectRequest(r)} className="cursor-pointer border-l-4 border-l-green-400 opacity-70">
                     <CardContent className="p-4 flex items-center justify-between">
                       <div>
                         <p className="font-mono text-xs text-muted-foreground">{r.number}</p>
@@ -221,7 +226,7 @@ const InstallerDashboard = () => {
                 aria-label="Закрыть заявку"
               />
             )}
-            <Card className={`border-t-4 border-t-primary bg-card ${isMobile ? "fixed inset-x-2 top-[calc(env(safe-area-inset-top,0px)+8px)] bottom-[calc(env(safe-area-inset-bottom,0px)+6rem)] z-[85] overflow-y-auto shadow-2xl rounded-2xl" : ""}`}>
+            <Card ref={detailRef} className={`scroll-mt-20 border-t-4 border-t-primary bg-card ${isMobile ? "fixed inset-x-2 top-[calc(env(safe-area-inset-top,0px)+8px)] bottom-[calc(env(safe-area-inset-bottom,0px)+6rem)] z-[85] overflow-y-auto shadow-2xl rounded-2xl" : ""}`}>
               <CardContent className="p-6 space-y-5">
               <div className="flex items-start justify-between">
                 <div>
@@ -275,6 +280,12 @@ const InstallerDashboard = () => {
                 </div>
               )}
 
+              <section className="space-y-2">
+                <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Комментарии</h3>
+                <RequestComments requestId={selected.id} currentUserId={user?.id} currentUserRole="installer"
+                  defaultStage="installation" readOnly={selected.status === "cancelled"} />
+              </section>
+
               {/* Existing files from request */}
               <div className="border border-border rounded-xl p-4">
                 <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3 flex items-center gap-1.5">
@@ -307,7 +318,7 @@ const InstallerDashboard = () => {
               </div>
 
               {/* Accept button - only if not yet accepted */}
-              {!selected.accepted_at && selected.status !== "closed" && (
+              {canReport && !selected.accepted_at && (
                 <div className="border border-blue-200 bg-blue-50 rounded-xl p-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-start gap-2">
@@ -340,7 +351,7 @@ const InstallerDashboard = () => {
                 </div>
               )}
 
-              {!selected.agreed_date && (
+              {canReport && !selected.agreed_date && (
                 <div className="border border-amber-300 bg-amber-50 rounded-xl p-4">
                   <div className="flex items-start gap-2">
                     <AlertCircle size={16} className="text-amber-600 mt-0.5 shrink-0" />
@@ -352,7 +363,7 @@ const InstallerDashboard = () => {
                 </div>
               )}
 
-              {selected.agreed_date && (
+              {canReport && selected.agreed_date && (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between px-3 py-2 bg-primary/5 rounded-lg border border-primary/20">
                     <div className="flex items-center gap-2">
@@ -400,7 +411,7 @@ const InstallerDashboard = () => {
                 </div>
               )}
 
-              {dateConfirmed && (
+              {canReport && dateConfirmed && (
                 <div className="border-t border-border pt-4 space-y-4">
                   <h3 className="text-sm font-semibold flex items-center gap-2"><ClipboardCheck size={16} /> {isReclamation ? "Отчёт о рекламации" : "Отчёт о монтаже"}</h3>
 

@@ -22,16 +22,8 @@ function normalizePhone(phone) {
   return '+7' + d.slice(1, 11);
 }
 
-// === Уведомления (Telegram + SMS) ===
-const SITE_URL = process.env.SITE_URL || 'https://doorium.ru';
-const {
-  sendTelegram,
-  sendSms,
-  notifyUser,
-  notifyUserById,
-  notifyManagersAndAdmins,
-  notifyPartner,
-} = require('./notify');
+const { sessionAuth } = require('./sessionAuth');
+const { createAddressSuggestions } = require('./addressSuggestions');
 
 const statusLabels = {
   new: 'Новая',
@@ -88,6 +80,7 @@ function generatePin() {
 }
 
 const app = express();
+app.set('trust proxy', 'loopback');
 const PORT = process.env.PORT || 3001;
 
 app.use(cors({
@@ -113,11 +106,23 @@ app.use(cors({
     callback(new Error('Not allowed by CORS: ' + origin));
   },
   credentials: true,
+  exposedHeaders: ['Idempotent-Replayed', 'Retry-After'],
 }));
 app.use(express.json());
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const { createPush, validateDevice, validSubscription } = require('./push');
+const push = createPush({ pool, webpush });
+const { publishRequestCreated, publishUpdate, publishComment } = require('./requestNotifications').createRequestNotifications({
+  push, typeLabels, statusLabels,
+});
 let hasClosedAtColumn = false;
+
+const {
+  createSyncWriter, scheduleSyncCleanup, uploadObjectName, checkVersion, checkRequestWrite, rejectWrite,
+} = require('./syncGuard');
+const syncWrite = createSyncWriter(pool);
+scheduleSyncCleanup(pool);
 
 const s3 = new S3Client({
   endpoint: process.env.S3_ENDPOINT,
@@ -144,16 +149,10 @@ const upload = multer({
   limits: { fileSize: 20 * 1024 * 1024 },
 });
 
-const auth = (req, res, next) => {
-  const token = req.headers.authorization?.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'Нет токена' });
-  try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
-    next();
-  } catch {
-    res.status(401).json({ error: 'Невалидный токен' });
-  }
-};
+const auth = sessionAuth({ pool, jwt, secret: process.env.JWT_SECRET });
+
+app.post('/api/addresses/suggest', auth, createAddressSuggestions());
+app.post('/api/addresses/suggest/public', createAddressSuggestions({ publicForm: true }));
 
 // === Health ===
 app.get('/health', async (req, res) => {
@@ -165,36 +164,25 @@ app.get('/health', async (req, res) => {
   }
 });
 
-app.post('/api/notify/test-sms', auth, async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Только администратор может отправить тестовую SMS' });
-  const phone = normalizePhone(req.body.phone) || req.body.phone;
-  if (!phone) return res.status(400).json({ error: 'Укажите phone' });
-  const message = req.body.message || `Doorium SMS test ${new Date().toLocaleString('ru-RU')}`;
-  const result = await sendSms(phone, message, { diagnose: true });
-  res.json(result);
-});
-
 // === Upload / Delete files ===
-app.post('/api/upload', auth, upload.single('file'), async (req, res) => {
-  try {
-    if (!req.file) return res.status(400).json({ error: 'Файл не передан' });
-    const ext = req.file.originalname.split('.').pop();
-    const folder = req.body.folder || 'uploads';
-    const key = folder + '/' + crypto.randomUUID() + '.' + ext;
-    await s3.send(new PutObjectCommand({
-      Bucket: process.env.S3_BUCKET,
-      Key: key,
-      Body: req.file.buffer,
-      ContentType: req.file.mimetype,
-      ACL: 'public-read',
-    }));
-    const url = '/api/files/' + key;
-    res.json({ url, key });
-  } catch (err) {
-    console.error('Upload error:', err);
-    res.status(500).json({ error: 'Ошибка загрузки' });
+app.post('/api/upload', auth, upload.single('file'), syncWrite('Ошибка загрузки', async (req) => {
+  if (!req.file) rejectWrite(400, { error: 'Файл не передан' });
+  const ext = req.file.originalname.match(/\.([a-zA-Z0-9]{1,16})$/)?.[1] || 'bin';
+  const folder = req.body.folder || 'uploads';
+  if (typeof folder !== 'string' || !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(folder)) {
+    rejectWrite(400, { error: 'Неверная папка для загрузки' });
   }
-});
+  const key = folder + '/' + uploadObjectName(req.user.id, req.idempotencyKey) + '.' + ext;
+  await s3.send(new PutObjectCommand({
+    Bucket: process.env.S3_BUCKET,
+    Key: key,
+    Body: req.file.buffer,
+    ContentType: req.file.mimetype,
+    ACL: 'public-read',
+  }));
+  const url = '/api/files/' + key;
+  return { url, key };
+}));
 
 // === File proxy: streams S3 objects through our domain ===
 // Public access (matches previous S3 ACL: public-read)
@@ -240,17 +228,13 @@ app.get(/^\/api\/files\/(.+)$/, async (req, res) => {
   }
 });
 
-app.delete('/api/files', auth, async (req, res) => {
-  try {
-    const key = req.query.key;
-    if (!key) return res.status(400).json({ error: 'Key не указан' });
-    await s3.send(new DeleteObjectCommand({ Bucket: process.env.S3_BUCKET, Key: key }));
-    res.json({ success: true });
-  } catch (err) {
-    console.error('Delete error:', err);
-    res.status(500).json({ error: 'Ошибка удаления' });
-  }
-});
+app.delete('/api/files', auth, syncWrite('Ошибка удаления', async (req) => {
+  const key = req.query.key;
+  if (!['admin', 'manager'].includes(req.user.role)) rejectWrite(403, { error: 'Нет доступа к удалению файлов' });
+  if (!key || typeof key !== 'string') rejectWrite(400, { error: 'Key не указан' });
+  await s3.send(new DeleteObjectCommand({ Bucket: process.env.S3_BUCKET, Key: key }));
+  return { success: true };
+}));
 
 // === Auth ===
 
@@ -291,16 +275,13 @@ app.post('/api/auth/register', async (req, res) => {
   }
   registerAttempts.set(ip, attempts + 1);
 
-  const { name, phone: rawPhone, pin, role, telegram_id } = req.body;
+  const { name, phone: rawPhone, pin, role } = req.body;
   const phone = normalizePhone(rawPhone);
   if (!name || !phone || !pin || !role) {
     return res.status(400).json({ error: 'Заполните все обязательные поля' });
   }
   if (!/^\d{4}$/.test(pin)) {
     return res.status(400).json({ error: 'ПИН-код должен быть 4 цифры' });
-  }
-  if (telegram_id && !/^\d+$/.test(telegram_id)) {
-    return res.status(400).json({ error: 'Telegram ID должен содержать только цифры' });
   }
   if (!['manager', 'measurer', 'installer', 'partner'].includes(role)) {
     return res.status(400).json({ error: 'Недопустимая роль' });
@@ -311,12 +292,11 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(409).json({ error: 'Аккаунт с таким номером уже существует' });
     }
     const { rows } = await pool.query(
-      'INSERT INTO users (name, phone, pin, role, telegram_id, active) VALUES ($1, $2, $3, $4, $5, false) RETURNING id, name, role, active',
-      [name, phone, pin, role, telegram_id]
+      'INSERT INTO users (name, phone, pin, role, active) VALUES ($1, $2, $3, $4, false) RETURNING id, name, role, active',
+      [name, phone, pin, role]
     );
-    await notifyManagersAndAdmins(pool,
-      `👤 <b>Новая регистрация</b>\n\nИмя: ${name}\nТелефон: ${phone}\nРоль: ${roleLabels[role] || role}\n\nАккаунт ожидает активации.\n\n👉 <a href="${SITE_URL}/admin/accounts">Открыть аккаунты</a>`
-    );
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'user_registered',
+      title: 'Новая регистрация', body: `${roleLabels[role] || role} ожидает активации`, url: '/admin/accounts' }]);
     res.json({ success: true, message: 'Регистрация отправлена на одобрение администратору', user: rows[0] });
   } catch (err) {
     console.error('Register error:', err);
@@ -376,60 +356,12 @@ app.post('/api/auth/pin', async (req, res) => {
   }
 });
 
-// Telegram auth sessions
-const telegramSessions = new Map();
-
-app.post('/api/auth/telegram/session', (req, res) => {
-  const code = crypto.randomUUID().slice(0, 8);
-  telegramSessions.set(code, { status: 'pending', createdAt: Date.now() });
-  setTimeout(() => telegramSessions.delete(code), 5 * 60 * 1000);
-  res.json({ code });
-});
-
-app.post('/api/auth/telegram/confirm', async (req, res) => {
-  const { code, telegramId } = req.body;
-  const session = telegramSessions.get(code);
-  if (!session) return res.status(404).json({ error: 'Сессия не найдена' });
-  try {
-    const { rows } = await pool.query(
-      'SELECT * FROM users WHERE telegram_id = $1 AND active = true',
-      [telegramId]
-    );
-    if (rows.length === 0) return res.status(403).json({ error: 'Пользователь не найден' });
-    const user = rows[0];
-    const token = jwt.sign(
-      { id: user.id, role: user.role, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: '30d' }
-    );
-    telegramSessions.set(code, {
-      status: 'confirmed',
-      token,
-      user: { id: user.id, name: user.name, role: user.role },
-    });
-    res.json({ success: true });
-  } catch (err) {
-    console.error('Confirm error:', err);
-    res.status(500).json({ error: 'Ошибка' });
-  }
-});
-
-app.get('/api/auth/telegram/check/:code', (req, res) => {
-  const session = telegramSessions.get(req.params.code);
-  if (!session) return res.json({ status: 'expired' });
-  if (session.status === 'confirmed') {
-    telegramSessions.delete(req.params.code);
-    return res.json({ status: 'confirmed', token: session.token, user: session.user });
-  }
-  res.json({ status: 'pending' });
-});
-
 // === Users ===
 app.get('/api/users', auth, async (req, res) => {
   if (!['admin', 'manager'].includes(req.user.role)) return res.status(403).json({ error: 'Доступ запрещён' });
   try {
     const { rows } = await pool.query(
-      'SELECT id, name, role, telegram_id, phone, email, notes, pin, active, created_at FROM users ORDER BY created_at DESC'
+      'SELECT id, name, role, phone, email, notes, pin, active, created_at FROM users ORDER BY created_at DESC'
     );
     res.json(rows);
   } catch (err) {
@@ -440,11 +372,11 @@ app.get('/api/users', auth, async (req, res) => {
 
 app.post('/api/users', auth, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
-  const { name, role, telegramId, phone, email, notes, pin } = req.body;
+  const { name, role, phone, email, notes, pin } = req.body;
   try {
     const { rows } = await pool.query(
-      'INSERT INTO users (name, role, telegram_id, phone, email, notes, pin, active) VALUES ($1, $2, $3, $4, $5, $6, $7, true) RETURNING *',
-      [name, role, telegramId, normalizePhone(phone) || null, email || null, notes || null, pin || null]
+      'INSERT INTO users (name, role, phone, email, notes, pin, active) VALUES ($1, $2, $3, $4, $5, $6, true) RETURNING id, name, role, phone, email, notes, pin, active, created_at',
+      [name, role, normalizePhone(phone) || null, email || null, notes || null, pin || null]
     );
     res.json(rows[0]);
   } catch (err) {
@@ -457,7 +389,7 @@ app.put('/api/users/:id', auth, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
   try {
     const { id } = req.params;
-    const { name, phone, email, notes, telegram_id, pin, active, role } = req.body;
+    const { name, phone, email, notes, pin, active, role } = req.body;
     const fields = [];
     const values = [];
     let idx = 1;
@@ -465,14 +397,13 @@ app.put('/api/users/:id', auth, async (req, res) => {
     if (phone !== undefined) { fields.push(`phone = $${idx++}`); values.push(normalizePhone(phone) || null); }
     if (email !== undefined) { fields.push(`email = $${idx++}`); values.push(email || null); }
     if (notes !== undefined) { fields.push(`notes = $${idx++}`); values.push(notes || null); }
-    if (telegram_id !== undefined) { fields.push(`telegram_id = $${idx++}`); values.push(telegram_id || null); }
     if (pin !== undefined) { fields.push(`pin = $${idx++}`); values.push(pin || null); }
     if (active !== undefined) { fields.push(`active = $${idx++}`); values.push(active); }
     if (role !== undefined) { fields.push(`role = $${idx++}`); values.push(role); }
     if (fields.length === 0) return res.status(400).json({ error: 'Нет данных' });
     values.push(id);
     const { rows } = await pool.query(
-      `UPDATE users SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
+      `UPDATE users SET ${fields.join(', ')} WHERE id = $${idx} RETURNING id, name, role, phone, email, notes, pin, active, created_at`,
       values
     );
     if (!rows.length) return res.status(404).json({ error: 'Не найден' });
@@ -523,6 +454,11 @@ app.post('/api/upload/reclamation', upload.single('file'), async (req, res) => {
 });
 
 // === Requests ===
+const {
+  canViewRequest, writeProblem, requestForRole, photosForRole, stampPhotos,
+  commentVisible, commentForRole, commentStage,
+} = require('./requestAccess');
+
 function appendRequestAccess(user, conds, params) {
   const idx = params.length + 1;
   if (user.role === 'partner') {
@@ -532,6 +468,8 @@ function appendRequestAccess(user, conds, params) {
   } else if (user.role === 'installer') {
     conds.push(`(installer_id = $${idx} OR installer_2_id = $${idx} OR installer_3_id = $${idx} OR installer_4_id = $${idx})`);
     params.push(user.id);
+  } else if (!['admin', 'manager'].includes(user.role)) {
+    conds.push('FALSE');
   }
 }
 
@@ -645,7 +583,7 @@ app.get('/api/requests', auth, async (req, res) => {
       fileStats = { ...filteredFiles.rows[0], ...allFiles.rows[0] };
     }
     const partnerIds = [...new Set(requestsData.map((row) => row.partner_id).filter(Boolean))];
-    if (partnerIds.length > 0) {
+    if (req.user.role !== 'installer' && partnerIds.length > 0) {
       const partnerRes = await pool.query(
         'SELECT id, name, phone FROM users WHERE id = ANY($1::uuid[])',
         [partnerIds]
@@ -659,7 +597,7 @@ app.get('/api/requests', auth, async (req, res) => {
     }
 
     res.json({
-      data: requestsData,
+      data: requestsData.map(row => requestForRole(req.user, row)),
       total: countRes.rows[0].total,
       page: parseInt(page),
       limit: parseInt(limit),
@@ -776,7 +714,7 @@ app.get('/api/requests/:id', auth, async (req, res) => {
       params
     );
     if (!rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
-    res.json(rows[0]);
+    res.json(requestForRole(req.user, rows[0]));
   } catch (err) {
     console.error('Get request error:', err);
     res.status(500).json({ error: 'Ошибка загрузки заявки' });
@@ -802,15 +740,7 @@ app.post('/api/requests/public', async (req, res) => {
     );
 
     const req_data = rows[0];
-    await notifyManagersAndAdmins(pool,
-      `📋 <b>Новая заявка ${req_data.number}</b>\n\nКлиент: ${req_data.client_name}\nТелефон: ${req_data.client_phone}\nАдрес: ${req_data.client_address}\nТип: ${typeLabels[req_data.type] || req_data.type}\nИсточник: Сайт\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-    );
-    await sendPushToRoles(['admin', 'manager'], {
-      title: `Новая заявка ${req_data.number}`,
-      body: `${req_data.client_name} — ${req_data.client_address}`,
-      url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`,
-    });
-
+    publishRequestCreated(req_data, null, 'Сайт');
     res.json(req_data);
   } catch (err) {
     console.error('Public request error:', err);
@@ -818,379 +748,216 @@ app.post('/api/requests/public', async (req, res) => {
   }
 });
 
-const COMMENT_STAGES = ['measurement', 'installation', 'general'];
-
-// Этап файла по типу заявки
-function stageForType(type) {
-  return type === 'measurement' ? 'measurement' : 'installation';
-}
-
-// Проставить stage всем файлам, у которых его нет
-function withStage(photos, type) {
-  if (!Array.isArray(photos)) return [];
-  const fallback = stageForType(type);
-  return photos.map((p) => (p && typeof p === 'object' ? { ...p, stage: p.stage || fallback } : p));
-}
-
-async function copyCommentsFromParent(newId, parentId) {
-  try {
-    await pool.query(
-      `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text, created_at)
-       SELECT $1, author_id, author_name, author_role, stage, text, created_at
-       FROM request_comments WHERE request_id = $2 AND is_deleted = false ORDER BY created_at ASC`,
-      [newId, parentId]
-    );
-  } catch (e) {
-    console.error('Copy comments error:', e.message);
-  }
-}
-
-// Файлы родителя копируются с сохранением их исходного этапа
-async function inheritParentPhotos(newRequest, parentId) {
-  try {
-    const parent = await pool.query('SELECT type, photos FROM requests WHERE id = $1', [parentId]);
-    const parentRow = parent.rows[0];
-    if (!parentRow || !Array.isArray(parentRow.photos) || parentRow.photos.length === 0) return null;
-    const inherited = withStage(parentRow.photos, parentRow.type);
-    const own = Array.isArray(newRequest.photos) ? newRequest.photos : [];
-    const ownUrls = new Set(own.map((p) => p && p.url));
-    const merged = [...inherited.filter((p) => !ownUrls.has(p && p.url)), ...own];
-    const upd = await pool.query('UPDATE requests SET photos = $1::jsonb WHERE id = $2 RETURNING photos', [JSON.stringify(merged), newRequest.id]);
-    return upd.rows[0].photos;
-  } catch (e) {
-    console.error('Copy photos error:', e.message);
-    return null;
-  }
+async function copyCommentsFromParent(db, newId, parentId) {
+  await db.query(
+    `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text, created_at)
+     SELECT $1, author_id, author_name, author_role, stage, text, created_at
+     FROM request_comments WHERE request_id = $2 AND is_deleted = false ORDER BY created_at ASC`,
+    [newId, parentId]
+  );
 }
 
 // Create request (from CRM)
-app.post('/api/requests', auth, async (req, res) => {
-  try {
-    const { client_name, client_phone: rawPhone, client_address, city, type, work_description, source, comment, extra_name, extra_phone: rawExtraPhone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, pencil_cases, parent_request_id } = req.body;
-    const client_phone = normalizePhone(rawPhone) || rawPhone;
-    const extra_phone = rawExtraPhone ? (normalizePhone(rawExtraPhone) || rawExtraPhone) : null;
-    const countResult = await pool.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM requests");
-    const number = 'REQ-' + String(parseInt(countResult.rows[0].count) + 1).padStart(3, '0');
-
-    const partnerId = req.user.role === 'partner' ? req.user.id : (req.body.partner_id || null);
-
-    const { rows } = await pool.query(
-      `INSERT INTO requests (number, partner_id, client_name, client_phone, client_address, city, type, work_description, source, notes, extra_name, extra_phone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, pencil_cases, parent_request_id, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, 'new') RETURNING *`,
-      [number, partnerId, client_name, client_phone, client_address, city || null, type || 'measurement', work_description || null, source || 'site', comment || null, extra_name || null, extra_phone || null, JSON.stringify(withStage(photos, type || 'measurement')), interior_doors || null, entrance_doors || null, partitions || null, entrance_panels || null, baseboard_meters || null, portals || null, pencil_cases || null, parent_request_id || null]
-    );
-
-    const req_data = rows[0];
-
-    // Клонирование: комментарии и файлы родительской заявки
-    if (parent_request_id) {
-      await copyCommentsFromParent(req_data.id, parent_request_id);
-      const mergedPhotos = await inheritParentPhotos(req_data, parent_request_id);
-      if (mergedPhotos) req_data.photos = mergedPhotos;
-    }
-    const sourceName = req.user.role === 'partner' ? `Партнёр (${req.user.name})` : req.user.name;
-    await notifyManagersAndAdmins(pool,
-      `📋 <b>Новая заявка ${req_data.number}</b>\n\nКлиент: ${req_data.client_name}\nТелефон: ${req_data.client_phone}\nАдрес: ${req_data.client_address}\nТип: ${typeLabels[req_data.type] || req_data.type}\nИсточник: ${sourceName}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-    );
-    await sendPushToRoles(['admin', 'manager'], {
-      title: `Новая заявка ${req_data.number}`,
-      body: `${req_data.client_name} — ${req_data.client_address}`,
-      url: `/admin/requests?search=${encodeURIComponent(req_data.number)}`,
-    });
-
-    res.json(req_data);
-  } catch (err) {
-    console.error('Create request error:', err);
-    res.status(500).json({ error: 'Ошибка создания заявки' });
+app.post('/api/requests', auth, syncWrite('Ошибка создания заявки', async (req, db, afterCommit) => {
+  const { client_name, client_phone: rawPhone, client_address, city, type, work_description, source, comment, extra_name, extra_phone: rawExtraPhone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, pencil_cases, parent_request_id } = req.body;
+  const client_phone = normalizePhone(rawPhone) || rawPhone;
+  const extra_phone = rawExtraPhone ? (normalizePhone(rawExtraPhone) || rawExtraPhone) : null;
+  const parentRow = parent_request_id
+    ? (await db.query('SELECT * FROM requests WHERE id = $1 FOR SHARE', [parent_request_id])).rows[0]
+    : null;
+  if (parent_request_id && !canViewRequest(req.user, parentRow)) {
+    rejectWrite(404, { error: 'Исходная заявка не найдена' });
   }
-});
+  if (parentRow) checkRequestWrite(req, parentRow);
+  // Унаследованные вложения берём с сервера прежде, чем добавить новые из PWA.
+  const inherited = parentRow ? photosForRole('admin', parentRow.photos, parentRow.type) : [];
+  const newPhotos = stampPhotos(req.user, inherited, photos, type || 'measurement', true);
+  // Сериализуем выбор следующего номера для параллельных отправок из офлайн-очереди.
+  await db.query("SELECT pg_advisory_xact_lock(hashtext('doorium.request_number'))");
+  const countResult = await db.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM requests");
+  const number = 'REQ-' + String(parseInt(countResult.rows[0].count) + 1).padStart(3, '0');
+
+  const partnerId = req.user.role === 'partner' ? req.user.id : (parentRow?.partner_id || req.body.partner_id || null);
+
+  const { rows } = await db.query(
+    `INSERT INTO requests (number, partner_id, client_name, client_phone, client_address, city, type, work_description, source, notes, extra_name, extra_phone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, pencil_cases, parent_request_id, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, 'new') RETURNING *`,
+    [number, partnerId, client_name, client_phone, client_address, city || null, type || 'measurement', work_description || null, source || 'site', comment ?? req.body.notes ?? parentRow?.notes ?? null, extra_name || null, extra_phone || null, JSON.stringify(newPhotos), interior_doors ?? parentRow?.interior_doors ?? null, entrance_doors ?? parentRow?.entrance_doors ?? null, partitions ?? parentRow?.partitions ?? null, entrance_panels ?? parentRow?.entrance_panels ?? null, baseboard_meters ?? parentRow?.baseboard_meters ?? null, portals ?? parentRow?.portals ?? null, pencil_cases ?? parentRow?.pencil_cases ?? null, parent_request_id || null]
+  );
+
+  const req_data = rows[0];
+
+  if (parent_request_id) await copyCommentsFromParent(db, req_data.id, parent_request_id);
+  const sourceName = req.user.role === 'partner' ? `Партнёр (${req.user.name})` : req.user.name;
+  afterCommit(() => publishRequestCreated(req_data, parentRow, sourceName));
+  return requestForRole(req.user, req_data);
+}));
 
 // Update request
-app.put('/api/requests/:id', auth, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const updates = req.body;
-    const role = req.user.role;
+app.put('/api/requests/:id', auth, syncWrite('Ошибка обновления заявки', async (req, db, afterCommit) => {
+  const { id } = req.params;
+  const updates = { ...req.body };
+  delete updates.updated_at;
+  const role = req.user.role;
 
-    const current = await pool.query('SELECT * FROM requests WHERE id = $1', [id]);
-    if (current.rows.length === 0) return res.status(404).json({ error: 'Заявка не найдена' });
-    const request = current.rows[0];
-    console.info(`Request update: id=${id}, number=${request.number}, role=${role}, fields=${Object.keys(updates).join(',') || '-'}`);
+  const current = await db.query('SELECT * FROM requests WHERE id = $1 FOR UPDATE', [id]);
+  if (current.rows.length === 0) rejectWrite(404, { error: 'Заявка не найдена' });
+  const request = current.rows[0];
+  console.info(`Request update: id=${id}, number=${request.number}, role=${role}, fields=${Object.keys(updates).join(',') || '-'}`);
 
-    // Partners can edit their own open requests
-    if (role === 'partner') {
-      if (request.partner_id !== req.user.id) {
-        return res.status(403).json({ error: 'Нет доступа к этой заявке' });
-      }
-      if (request.status === 'closed') {
-        return res.status(403).json({ error: 'Закрытые заявки нельзя редактировать' });
-      }
-      const partnerAllowed = ['client_name', 'client_phone', 'client_address', 'city', 'extra_name', 'extra_phone', 'work_description', 'interior_doors', 'entrance_doors', 'partitions', 'entrance_panels', 'baseboard_meters', 'portals', 'pencil_cases', 'notes', 'photos', 'partner_notes'];
-      const forbidden = Object.keys(updates).filter(k => !partnerAllowed.includes(k));
-      if (forbidden.length > 0) {
-        return res.status(403).json({ error: `Партнёрам недоступно изменение: ${forbidden.join(', ')}` });
-      }
-    }
-
-    // Executors can only change limited fields
-    const executorAllowed = ['agreed_date', 'status_comment', 'photos', 'status', 'notes', 'amount', 'accepted_at'];
-    if (['measurer', 'installer'].includes(role)) {
-      const forbidden = Object.keys(updates).filter(k => !executorAllowed.includes(k));
-      if (forbidden.length > 0) {
-        return res.status(403).json({ error: `Вам недоступно изменение: ${forbidden.join(', ')}` });
-      }
-    }
-
-    const statusChangedByUser = updates.status && updates.status !== request.status;
-
-    // Auto-assign status on executor assignment
-    if (!statusChangedByUser && updates.measurer_id && !request.measurer_id && ['new', 'pending'].includes(request.status)) {
-      updates.status = 'measurer_assigned';
-    }
-    if (!statusChangedByUser && updates.installer_id && !request.installer_id && ['new', 'pending'].includes(request.status)) {
-      updates.status = 'installer_assigned';
-    }
-
-    // Auto: date agreed
-    if (!statusChangedByUser && updates.agreed_date && ['measurer_assigned', 'new', 'pending'].includes(request.status)) {
-      updates.status = 'date_agreed';
-    }
-
-    // Auto: installation rescheduled
-    const userExplicitlyChangedStatus = statusChangedByUser;
-    if (updates.agreed_date && !userExplicitlyChangedStatus && ["date_agreed", "installation_rescheduled"].includes(request.status) && request.type === "installation" && ["installer", "admin", "manager"].includes(role)) {
-      updates.status = "installation_rescheduled";
-    }
-
-    // Measurer can reschedule measurement date
-    if (updates.agreed_date && role === 'measurer' && request.agreed_date && request.type === 'measurement' && request.status === 'date_agreed') {
-      updates.status = 'date_agreed';
-    }
-
-    // Validate status transition
-    if (updates.status && updates.status !== request.status) {
-      if (['admin', 'manager', 'measurer', 'installer'].includes(role)) {
-        if (!isValidTransition(request.type, request.status, updates.status, role)) {
-          return res.status(400).json({
-            error: `Невозможен переход из "${statusLabels[request.status]}" в "${statusLabels[updates.status]}" для типа "${typeLabels[request.type]}"`
-          });
-        }
-      }
-    }
-
-    // Normalize phones
-    if (updates.client_phone) {
-      updates.client_phone = normalizePhone(updates.client_phone) || updates.client_phone;
-    }
-    if (updates.extra_phone) {
-      updates.extra_phone = normalizePhone(updates.extra_phone) || updates.extra_phone;
-    }
-
-    // Auto: closed_at (do not override admin-supplied value)
-    const closedAtProvided = Object.prototype.hasOwnProperty.call(updates, 'closed_at');
-    if (hasClosedAtColumn) {
-      if (closedAtProvided) {
-        // Only admin/manager can manually set closed_at
-        if (!['admin', 'manager'].includes(role)) {
-          delete updates.closed_at;
-        } else if (updates.closed_at) {
-          // Normalize: accept YYYY-MM-DD or ISO string
-          const v = String(updates.closed_at);
-          updates.closed_at = v.length === 10 ? new Date(v + 'T12:00:00Z').toISOString() : new Date(v).toISOString();
-        }
-      } else {
-        if (updates.status === 'closed' && request.status !== 'closed') {
-          updates.closed_at = new Date().toISOString();
-        }
-        if (updates.status && updates.status !== 'closed' && request.status === 'closed') {
-          updates.closed_at = null;
-        }
-      }
-    } else if (closedAtProvided) {
-      delete updates.closed_at;
-    }
-
-    // Build UPDATE query
-    const fields = [];
-    const values = [];
-    let idx = 1;
-    for (const [key, value] of Object.entries(updates)) {
-      if (key === 'photos') {
-        fields.push(`${key} = $${idx}::jsonb`);
-        values.push(JSON.stringify(value));
-      } else {
-        fields.push(`${key} = $${idx}`);
-        values.push(value);
-      }
-      idx++;
-    }
-    if (fields.length === 0) return res.status(400).json({ error: 'Нет данных для обновления' });
-
-    values.push(id);
-    const result = await pool.query(
-      `UPDATE requests SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
-      values
-    );
-    const updated = result.rows[0];
-
-    // Start bridge delivery immediately after saving, independently of notifications.
-    if (updated.external_id && updated.external_system) {
-      bridgeAutoSync(updated.id).catch(err => console.error('Bridge auto-sync bg error:', err.message));
-    }
-
-    // === NOTIFICATIONS ===
-
-    // 1. Measurer assigned
-    if (updates.measurer_id && updates.measurer_id !== request.measurer_id) {
-      await notifyUserById(pool, updates.measurer_id,
-        `🔔 <b>Новая заявка на замер</b>\n\nКлиент: ${updated.client_name}\nТелефон: ${updated.client_phone}\nАдрес: ${updated.client_address}\n\nПерейдите в личный кабинет.\n\n👉 <a href="${SITE_URL}/login">Войти в кабинет</a>`
-      );
-      await sendPushToUser(updates.measurer_id, {
-        title: 'Новая заявка на замер',
-        body: `${updated.client_name} — ${updated.client_address}`,
-        url: `/measurer?highlight=${updated.id}`,
-      });
-      if (request.measurer_id && request.measurer_id !== updates.measurer_id) {
-        await notifyUserById(pool, request.measurer_id,
-          `ℹ️ <b>Вы сняты с заявки</b>\n\nЗаявка ${updated.number} передана другому исполнителю.`
-        );
-        await sendPushToUser(request.measurer_id, {
-          title: 'Вы сняты с заявки',
-          body: `Заявка ${updated.number} передана другому исполнителю.`,
-          url: `/measurer`,
-        });
-      }
-    }
-
-    // 2. Installer assigned
-    const installerFields = ['installer_id', 'installer_2_id', 'installer_3_id', 'installer_4_id'];
-    const newlyAssignedInstallers = installerFields
-      .filter((field) => updates[field] && updates[field] !== request[field])
-      .map((field) => ({ field, id: updates[field] }));
-    if (newlyAssignedInstallers.length > 0) {
-      const dateStr = updated.agreed_date ? new Date(updated.agreed_date).toLocaleDateString('ru-RU') : 'не назначена';
-      for (const assigned of newlyAssignedInstallers) {
-        console.info(`Installer notify trigger: request=${updated.number}, field=${assigned.field}, old=${request[assigned.field] || '-'}, new=${assigned.id}, date=${dateStr}`);
-        await notifyUserById(pool, assigned.id,
-          `🔔 <b>Новый монтаж</b>\n\nКлиент: ${updated.client_name}\nТелефон: ${updated.client_phone}\nАдрес: ${updated.client_address}\nДата: ${dateStr}\n\n👉 <a href="${SITE_URL}/login">Войти в кабинет</a>`
-        );
-        await sendPushToUser(assigned.id, {
-          title: 'Новый монтаж',
-          body: `${updated.client_name} — ${updated.client_address}, дата: ${dateStr}`,
-          url: `/installer?highlight=${updated.id}`,
-        });
-      }
-      if (request.installer_id && request.installer_id !== updates.installer_id) {
-        await notifyUserById(pool, request.installer_id,
-          `ℹ️ <b>Вы сняты с заявки</b>\n\nЗаявка ${updated.number} передана другому исполнителю.`
-        );
-        await sendPushToUser(request.installer_id, {
-          title: 'Вы сняты с заявки',
-          body: `Заявка ${updated.number} передана другому исполнителю.`,
-          url: `/installer`,
-        });
-      }
-    }
-
-    // 3. Date agreed/rescheduled → managers
-    if (updates.agreed_date && updates.agreed_date !== request.agreed_date) {
-      const action = request.agreed_date ? 'перенесена' : 'согласована';
-      const comment = updates.status_comment ? `\nКомментарий: ${updates.status_comment}` : '';
-      await notifyManagersAndAdmins(pool,
-        `📅 <b>Дата ${action}</b>\n\nЗаявка: ${updated.number}\nНовая дата: ${new Date(updates.agreed_date).toLocaleDateString('ru-RU')}${comment}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-      );
-      await sendPushToRoles(['admin', 'manager'], {
-        title: `Дата ${action}`,
-        body: `Заявка ${updated.number} — ${new Date(updates.agreed_date).toLocaleDateString('ru-RU')}`,
-        url: `/admin/requests?search=${encodeURIComponent(updated.number)}`,
-      });
-    }
-
-    // 4. Work completed → managers
-    if (updates.status && ['measurement_done', 'closed'].includes(updates.status) && request.status !== updates.status) {
-      await notifyManagersAndAdmins(pool,
-        `✅ <b>Работа завершена</b>\n\nЗаявка: ${updated.number}\nТип: ${typeLabels[updated.type] || updated.type}\nСтатус: ${statusLabels[updates.status]}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-      );
-      await sendPushToRoles(['admin', 'manager'], {
-        title: 'Работа завершена',
-        body: `Заявка ${updated.number} — ${statusLabels[updates.status]}`,
-        url: `/admin/requests?search=${encodeURIComponent(updated.number)}`,
-      });
-    }
-
-    // 5. Cancelled → notify executors
-    if (updates.status === 'cancelled' && request.status !== 'cancelled') {
-      const executorIds = [updated.measurer_id, updated.installer_id].filter(Boolean);
-      for (const execId of executorIds) {
-        await notifyUserById(pool, execId,
-          `❌ <b>Заявка отменена</b>\n\nЗаявка ${updated.number} была отменена.`
-        );
-        await sendPushToUser(execId, {
-          title: 'Заявка отменена',
-          body: `Заявка ${updated.number} была отменена.`,
-        });
-      }
-    }
-
-    // 6. Status change → partner
-    if (updates.status && updates.status !== request.status && updated.partner_id) {
-      await notifyPartner(pool, updated.partner_id,
-        `📌 <b>Статус заявки ${updated.number} изменён</b>\n\nНовый статус: ${statusLabels[updates.status] || updates.status}\n\n👉 <a href="${SITE_URL}/login">Подробнее в кабинете</a>`
-      );
-      await sendPushToUser(updated.partner_id, {
-        title: `Статус заявки ${updated.number}`,
-        body: `Новый статус: ${statusLabels[updates.status] || updates.status}`,
-        url: `/partner?search=${encodeURIComponent(updated.number)}`,
-      });
-    }
-
-    res.json(updated);
-  } catch (err) {
-    console.error('Update request error:', err);
-    res.status(500).json({ error: `Ошибка обновления заявки: ${err.message}` });
+  checkRequestWrite(req, request, { version: true });
+  // Имена столбцов для SQL берутся только из разрешённого набора.
+  const partnerAllowed = ['client_name', 'client_phone', 'client_address', 'city', 'extra_name', 'extra_phone',
+    'work_description', 'interior_doors', 'entrance_doors', 'partitions', 'entrance_panels', 'baseboard_meters',
+    'portals', 'pencil_cases', 'notes', 'photos', 'partner_notes'];
+  const executorAllowed = ['agreed_date', 'status_comment', 'photos', 'status', 'notes', 'accepted_at'];
+  if (role === 'partner' && request.status === 'closed') {
+    rejectWrite(403, { error: 'Закрытые заявки нельзя редактировать' });
   }
-});
+  const allowed = {
+    partner: partnerAllowed,
+    installer: executorAllowed,
+    measurer: [...executorAllowed, 'amount'],
+  }[role] || [...partnerAllowed, ...executorAllowed, 'amount', 'source', 'type', 'partner_id', 'measurer_id',
+    'installer_id', 'installer_2_id', 'installer_3_id', 'installer_4_id', 'closed_at'];
+  const forbidden = Object.keys(updates).filter(key => !allowed.includes(key));
+  if (forbidden.length) rejectWrite(403, { error: `Вам недоступно изменение: ${forbidden.join(', ')}` });
+
+  if ('photos' in updates) {
+    if (!Array.isArray(updates.photos)) rejectWrite(400, { error: 'Ожидался список файлов' });
+    updates.photos = stampPhotos(req.user, request.photos, updates.photos, updates.type || request.type);
+  }
+
+  const statusChangedByUser = updates.status && updates.status !== request.status;
+
+  // Auto-assign status on executor assignment
+  if (!statusChangedByUser && updates.measurer_id && !request.measurer_id && ['new', 'pending'].includes(request.status)) {
+    updates.status = 'measurer_assigned';
+  }
+  if (!statusChangedByUser && updates.installer_id && !request.installer_id && ['new', 'pending'].includes(request.status)) {
+    updates.status = 'installer_assigned';
+  }
+
+  // Auto: date agreed
+  if (!statusChangedByUser && updates.agreed_date && ['measurer_assigned', 'installer_assigned', 'new', 'pending'].includes(request.status)) {
+    updates.status = 'date_agreed';
+  }
+
+  // Auto: installation rescheduled
+  const userExplicitlyChangedStatus = statusChangedByUser;
+  const dateOnly = value => {
+    if (!value) return null;
+    if (typeof value === 'string') return value.split('T')[0];
+    return [value.getFullYear(), String(value.getMonth()+1).padStart(2,'0'), String(value.getDate()).padStart(2,'0')].join('-');
+  };
+  if (updates.agreed_date && dateOnly(request.agreed_date) !== dateOnly(updates.agreed_date) && !userExplicitlyChangedStatus && ["date_agreed", "installation_rescheduled"].includes(request.status) && request.type === "installation" && ["installer", "admin", "manager"].includes(role)) {
+    updates.status = "installation_rescheduled";
+  }
+
+  // Measurer can reschedule measurement date
+  if (updates.agreed_date && !userExplicitlyChangedStatus && role === 'measurer' && request.agreed_date && request.type === 'measurement' && request.status === 'date_agreed') {
+    updates.status = 'date_agreed';
+  }
+
+  // Validate status transition
+  if (updates.status && updates.status !== request.status) {
+    if (['admin', 'manager', 'measurer', 'installer'].includes(role)) {
+      if (!isValidTransition(request.type, request.status, updates.status, role)) {
+        rejectWrite(409, {
+          code: 'status_conflict', current: requestForRole(req.user, request),
+          error: `Невозможен переход из "${statusLabels[request.status]}" в "${statusLabels[updates.status]}" для типа "${typeLabels[request.type]}"`
+        });
+      }
+    }
+  }
+
+  // Normalize phones
+  if (updates.client_phone) {
+    updates.client_phone = normalizePhone(updates.client_phone) || updates.client_phone;
+  }
+  if (updates.extra_phone) {
+    updates.extra_phone = normalizePhone(updates.extra_phone) || updates.extra_phone;
+  }
+
+  // Auto: closed_at (do not override admin-supplied value)
+  const closedAtProvided = Object.prototype.hasOwnProperty.call(updates, 'closed_at');
+  if (hasClosedAtColumn) {
+    if (closedAtProvided) {
+      // Only admin/manager can manually set closed_at
+      if (!['admin', 'manager'].includes(role)) {
+        delete updates.closed_at;
+      } else if (updates.closed_at) {
+        // Normalize: accept YYYY-MM-DD or ISO string
+        const v = String(updates.closed_at);
+        updates.closed_at = v.length === 10 ? new Date(v + 'T12:00:00Z').toISOString() : new Date(v).toISOString();
+      }
+    } else {
+      if (updates.status === 'closed' && request.status !== 'closed') {
+        updates.closed_at = new Date().toISOString();
+      }
+      if (updates.status && updates.status !== 'closed' && request.status === 'closed') {
+        updates.closed_at = null;
+      }
+    }
+  } else if (closedAtProvided) {
+    delete updates.closed_at;
+  }
+
+  // Build UPDATE query
+  const fields = [];
+  const values = [];
+  let idx = 1;
+  for (const [key, value] of Object.entries(updates)) {
+    if (key === 'photos') {
+      fields.push(`${key} = $${idx}::jsonb`);
+      values.push(JSON.stringify(value));
+    } else {
+      fields.push(`${key} = $${idx}`);
+      values.push(value);
+    }
+    idx++;
+  }
+  if (fields.length === 0) rejectWrite(400, { error: 'Нет данных для обновления' });
+
+  values.push(id);
+  const result = await db.query(
+    `UPDATE requests SET ${fields.join(', ')} WHERE id = $${idx} RETURNING *`,
+    values
+  );
+  const updated = result.rows[0];
+  if (updated.external_id && updated.external_system) {
+    afterCommit(() => bridgeAutoSync(updated.id));
+  }
+  afterCommit(() => publishUpdate(request, updated, role));
+  return requestForRole(req.user, updated);
+}));
 
 // Delete request (admin only)
-app.delete("/api/requests/:id", auth, async (req, res) => {
-  try {
-    if (req.user.role !== "admin") {
-      return res.status(403).json({ error: "Только администратор может удалять заявки" });
-    }
-    const { id } = req.params;
-    // Check if request has bridge link — add to blacklist before deleting
-    const reqData = await pool.query("SELECT external_id, external_system FROM requests WHERE id = $1", [id]);
-    if (reqData.rows.length === 0) {
-      return res.status(404).json({ error: "Заявка не найдена" });
-    }
-    if (reqData.rows[0].external_id && reqData.rows[0].external_system) {
-      await pool.query(
-        'INSERT INTO bridge_rejected (external_id, external_system) VALUES ($1, $2) ON CONFLICT DO NOTHING',
-        [reqData.rows[0].external_id, reqData.rows[0].external_system]
-      );
-    }
-    await pool.query("DELETE FROM requests WHERE id = $1", [id]);
-    res.json({ success: true });
-  } catch (err) {
-    console.error("Delete request error:", err);
-    res.status(500).json({ error: "Ошибка удаления заявки" });
+app.delete("/api/requests/:id", auth, syncWrite('Ошибка удаления заявки', async (req, db) => {
+  if (req.user.role !== "admin") {
+    rejectWrite(403, { error: "Только администратор может удалять заявки" });
   }
-});
+  const { id } = req.params;
+  // Check if request has bridge link — add to blacklist before deleting
+  const reqData = await db.query("SELECT * FROM requests WHERE id = $1 FOR UPDATE", [id]);
+  if (reqData.rows.length === 0) {
+    rejectWrite(404, { error: "Заявка не найдена" });
+  }
+  checkVersion(req, reqData.rows[0]);
+  if (reqData.rows[0].external_id && reqData.rows[0].external_system) {
+    await db.query(
+      'INSERT INTO bridge_rejected (external_id, external_system) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [reqData.rows[0].external_id, reqData.rows[0].external_system]
+    );
+  }
+  await db.query("DELETE FROM requests WHERE id = $1", [id]);
+  return { success: true };
+}));
 
 // === Request comments ===
 async function loadRequestForComment(id) {
-  const { rows } = await pool.query('SELECT id, number, partner_id, measurer_id, installer_id, installer_2_id, installer_3_id, installer_4_id FROM requests WHERE id = $1', [id]);
+  const { rows } = await pool.query('SELECT id, number, type, status, partner_id, measurer_id, installer_id, installer_2_id, installer_3_id, installer_4_id FROM requests WHERE id = $1', [id]);
   return rows[0] || null;
-}
-
-function canViewRequest(user, request) {
-  if (['admin', 'manager'].includes(user.role)) return true;
-  if (user.role === 'partner') return request.partner_id === user.id;
-  if (user.role === 'measurer') return request.measurer_id === user.id;
-  if (user.role === 'installer') {
-    return [request.installer_id, request.installer_2_id, request.installer_3_id, request.installer_4_id].includes(user.id);
-  }
-  return false;
 }
 
 function mapComment(r) {
@@ -1203,6 +970,7 @@ function mapComment(r) {
     stage: r.stage,
     text: r.is_deleted ? '' : r.text,
     is_deleted: !!r.is_deleted,
+    is_external: !!r.external_system,
     created_at: r.created_at,
     updated_at: r.updated_at,
     edited_at: r.edited_at,
@@ -1218,89 +986,90 @@ app.get('/api/requests/:id/comments', auth, async (req, res) => {
       `SELECT c.*, u.name AS user_name, u.role AS user_role
        FROM request_comments c
        LEFT JOIN users u ON u.id = c.author_id
-       WHERE c.request_id = $1
+       WHERE c.request_id = $1 AND NOT c.is_deleted
        ORDER BY c.created_at ASC`,
       [req.params.id]
     );
-    res.json(rows.map(mapComment));
+    res.json(rows
+      .filter(row => commentVisible(req.user.role, row, request.type))
+      .map(row => commentForRole(req.user.role, mapComment(row))));
   } catch (err) {
     console.error('Get comments error:', err);
     res.status(500).json({ error: 'Ошибка загрузки комментариев' });
   }
 });
 
-app.post('/api/requests/:id/comments', auth, async (req, res) => {
-  try {
-    const request = await loadRequestForComment(req.params.id);
-    if (!request) return res.status(404).json({ error: 'Заявка не найдена' });
-    if (!canViewRequest(req.user, request)) return res.status(403).json({ error: 'Нет доступа' });
+app.post('/api/requests/:id/comments', auth, syncWrite('Ошибка добавления комментария', async (req, db, afterCommit) => {
+  const { rows: [request] } = await db.query('SELECT * FROM requests WHERE id = $1 FOR SHARE', [req.params.id]);
+  checkRequestWrite(req, request);
 
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ error: 'Комментарий пустой' });
-    if (text.length > 5000) return res.status(400).json({ error: 'Комментарий слишком длинный' });
-    const stage = COMMENT_STAGES.includes(req.body.stage) ? req.body.stage : 'general';
+  const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) rejectWrite(400, { error: 'Комментарий пустой' });
+  if (text.length > 5000) rejectWrite(400, { error: 'Комментарий слишком длинный' });
+  const stage = commentStage(req.user.role, req.body.stage);
+  if (!stage) rejectWrite(403, { error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
 
-    const { rows } = await pool.query(
-      `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [req.params.id, req.user.id, req.user.name || null, req.user.role, stage, text]
-    );
-    bridgePushComment(rows[0], 'upsert');
-    res.json(mapComment({ ...rows[0], user_name: req.user.name, user_role: req.user.role }));
-  } catch (err) {
-    console.error('Create comment error:', err);
-    res.status(500).json({ error: 'Ошибка добавления комментария' });
+  const { rows } = await db.query(
+    `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text)
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [req.params.id, req.user.id, req.user.name || null, req.user.role, stage, text]
+  );
+  afterCommit(() => bridgePushComment());
+  afterCommit(() => publishComment(request, rows[0]));
+  return commentForRole(req.user.role, mapComment({ ...rows[0], user_name: req.user.name, user_role: req.user.role }));
+}));
+
+async function editableComment(req, db) {
+  // Сначала блокируем заявку, затем комментарий, в том же порядке, что и при удалении заявки.
+  const id = req.params.commentId;
+  const { rows: [request] } = await db.query(
+    'SELECT * FROM requests WHERE id = (SELECT request_id FROM request_comments WHERE id = $1) FOR SHARE', [id]
+  );
+  if (!request) rejectWrite(404, { error: 'Комментарий не найден' });
+  checkRequestWrite(req, request);
+  const { rows: [comment] } = await db.query(
+    'SELECT * FROM request_comments WHERE id = $1 AND request_id = $2 FOR UPDATE', [id, request.id]
+  );
+  if (!comment) rejectWrite(404, { error: 'Комментарий не найден' });
+  const isOwner = comment.author_id && comment.author_id === req.user.id;
+  if ((!isOwner && !['admin', 'manager'].includes(req.user.role))
+      || !commentVisible(req.user.role, comment, request.type)) {
+    rejectWrite(403, { error: 'Можно изменять только свои комментарии' });
   }
-});
+  if (comment.external_system) rejectWrite(409, { error: 'Измените комментарий в исходной CRM' });
+  checkVersion(req, commentForRole(req.user.role, mapComment(comment)));
+  return comment;
+}
 
-app.put('/api/comments/:commentId', auth, async (req, res) => {
-  try {
-    const { rows: found } = await pool.query('SELECT * FROM request_comments WHERE id = $1', [req.params.commentId]);
-    if (!found.length) return res.status(404).json({ error: 'Комментарий не найден' });
-    const comment = found[0];
-    if (comment.is_deleted) return res.status(400).json({ error: 'Комментарий удалён' });
-    const isOwner = comment.author_id && comment.author_id === req.user.id;
-    if (!isOwner && !['admin', 'manager'].includes(req.user.role)) {
-      return res.status(403).json({ error: 'Можно редактировать только свои комментарии' });
-    }
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ error: 'Комментарий пустой' });
-    const stage = COMMENT_STAGES.includes(req.body.stage) ? req.body.stage : comment.stage;
-    const { rows } = await pool.query(
-      'UPDATE request_comments SET text = $1, stage = $2, updated_at = NOW(), edited_at = NOW() WHERE id = $3 RETURNING *',
-      [text, stage, req.params.commentId]
-    );
-    bridgePushComment(rows[0], 'upsert');
-    res.json(mapComment(rows[0]));
-  } catch (err) {
-    console.error('Update comment error:', err);
-    res.status(500).json({ error: 'Ошибка обновления комментария' });
-  }
-});
+app.put('/api/comments/:commentId', auth, syncWrite('Ошибка обновления комментария', async (req, db, afterCommit) => {
+  const comment = await editableComment(req, db);
+  if (comment.is_deleted) rejectWrite(400, { error: 'Комментарий удалён' });
+  const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) rejectWrite(400, { error: 'Комментарий пустой' });
+  if (text.length > 5000) rejectWrite(400, { error: 'Комментарий слишком длинный' });
+  const stage = commentStage(req.user.role, req.body.stage, comment.stage);
+  if (!stage) rejectWrite(403, { error: 'Комментарий к этому этапу вам недоступен', code: 'stage_forbidden' });
+  const { rows } = await db.query(
+    'UPDATE request_comments SET text = $1, stage = $2, updated_at = NOW(), edited_at = NOW() WHERE id = $3 AND NOT is_deleted RETURNING *',
+    [text, stage, req.params.commentId]
+  );
+  if (!rows.length) rejectWrite(404, { error: 'Комментарий удалён' });
+  afterCommit(() => bridgePushComment());
+  return commentForRole(req.user.role, mapComment(rows[0]));
+}));
 
 // Свои — мягкое удаление, admin/manager — жёсткое
-app.delete('/api/comments/:commentId', auth, async (req, res) => {
-  try {
-    const { rows: found } = await pool.query('SELECT * FROM request_comments WHERE id = $1', [req.params.commentId]);
-    if (!found.length) return res.status(404).json({ error: 'Комментарий не найден' });
-    const comment = found[0];
-    const isPrivileged = ['admin', 'manager'].includes(req.user.role);
-    const isOwner = comment.author_id && comment.author_id === req.user.id;
-    if (!isOwner && !isPrivileged) {
-      return res.status(403).json({ error: 'Можно удалять только свои комментарии' });
-    }
-    bridgePushComment(comment, 'delete');
-    if (isPrivileged) {
-      await pool.query('DELETE FROM request_comments WHERE id = $1', [req.params.commentId]);
-      return res.json({ success: true, hard: true });
-    }
-    await pool.query("UPDATE request_comments SET is_deleted = true, text = '', updated_at = NOW() WHERE id = $1", [req.params.commentId]);
-    res.json({ success: true, hard: false });
-  } catch (err) {
-    console.error('Delete comment error:', err);
-    res.status(500).json({ error: 'Ошибка удаления комментария' });
-  }
-});
+app.delete('/api/comments/:commentId', auth, syncWrite('Ошибка удаления комментария', async (req, db, afterCommit) => {
+  const comment = await editableComment(req, db);
+  const isPrivileged = ['admin', 'manager'].includes(req.user.role);
+  const { rows } = await db.query(isPrivileged
+    ? 'DELETE FROM request_comments WHERE id = $1 RETURNING *'
+    : "UPDATE request_comments SET is_deleted = true, text = '', updated_at = NOW() WHERE id = $1 AND NOT is_deleted RETURNING *",
+    [comment.id]);
+  if (!rows.length) rejectWrite(404, { error: 'Комментарий удалён' });
+  afterCommit(() => bridgePushComment());
+  return { success: true, hard: isPrivileged };
+}));
 
 // === Articles ===
 app.get('/api/articles', async (req, res) => {
@@ -1370,7 +1139,7 @@ app.get('/api/estimates', auth, async (req, res) => {
     const conds = [];
     const params = [];
     let i = 1;
-    if (req.user.role === 'measurer' || req.user.role === 'installer') {
+    if (!['admin', 'manager'].includes(req.user.role)) {
       conds.push(`created_by = $${i++}`); params.push(req.user.id);
     }
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
@@ -1395,7 +1164,7 @@ app.get('/api/estimates/:id', auth, async (req, res) => {
     const { rows } = await pool.query('SELECT * FROM estimates WHERE id = $1', [req.params.id]);
     if (!rows.length) return res.status(404).json({ error: 'Смета не найдена' });
     const est = rows[0];
-    if (['measurer', 'installer'].includes(req.user.role) && est.created_by !== req.user.id) {
+    if (!['admin', 'manager'].includes(req.user.role) && est.created_by !== req.user.id) {
       return res.status(403).json({ error: 'Нет доступа' });
     }
     res.json(est);
@@ -1405,54 +1174,53 @@ app.get('/api/estimates/:id', auth, async (req, res) => {
   }
 });
 
-app.put('/api/estimates/:id', auth, async (req, res) => {
-  try {
-    const existing = await pool.query('SELECT * FROM estimates WHERE id = $1', [req.params.id]);
-    if (!existing.rows.length) return res.status(404).json({ error: 'Смета не найдена' });
-    const est = existing.rows[0];
-    if (['measurer', 'installer'].includes(req.user.role) && est.created_by !== req.user.id) {
-      return res.status(403).json({ error: 'Нет доступа' });
-    }
-    const { client_name, client_phone, client_address, city, items, discount, total } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE estimates SET client_name = $1, client_phone = $2, client_address = $3, city = $4,
-         items = $5, discount = $6, total = $7, updated_at = NOW() WHERE id = $8 RETURNING *`,
-      [client_name ?? est.client_name, client_phone ?? est.client_phone, client_address ?? est.client_address,
-       city ?? est.city, JSON.stringify(items || []), discount || 0, total || 0, req.params.id]
-    );
-    res.json(rows[0]);
-  } catch (err) {
-    console.error('Update estimate error:', err);
-    res.status(500).json({ error: 'Ошибка обновления сметы' });
-  }
-});
+async function checkEstimateRequest(req, db, id) {
+  const { rows: [request] } = await db.query('SELECT * FROM requests WHERE id = $1 FOR SHARE', [id]);
+  checkRequestWrite(req, request);
+}
 
-app.post('/api/estimates', auth, async (req, res) => {
-  try {
-    const { client_name, client_phone, client_address, city, items, discount, total, request_id } = req.body;
-    const maxResult = await pool.query("SELECT COALESCE(MAX(NULLIF(regexp_replace(number, '\\D', '', 'g'), '')::int), 0) AS max FROM estimates");
-    const number = 'EST-' + String(parseInt(maxResult.rows[0].max) + 1).padStart(3, '0');
-    const { rows } = await pool.query(
-      `INSERT INTO estimates (number, client_name, client_phone, client_address, city, items, discount, total, created_by, request_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [number, client_name, client_phone || null, client_address || null, city || null, JSON.stringify(items || []), discount || 0, total || 0, req.user.id, request_id || null]
-    );
-    res.json(rows[0]);
-  } catch (err) {
-    console.error('Create estimate error:', err);
-    res.status(500).json({ error: 'Ошибка сохранения сметы' });
+app.put('/api/estimates/:id', auth, syncWrite('Ошибка обновления сметы', async (req, db) => {
+  const existing = await db.query('SELECT * FROM estimates WHERE id = $1 FOR UPDATE', [req.params.id]);
+  if (!existing.rows.length) rejectWrite(404, { error: 'Смета не найдена' });
+  const est = existing.rows[0];
+  if (!['admin', 'manager'].includes(req.user.role) && est.created_by !== req.user.id) {
+    rejectWrite(403, { error: 'Нет доступа' });
   }
-});
+  if (est.request_id) await checkEstimateRequest(req, db, est.request_id);
+  checkVersion(req, est);
+  const { client_name, client_phone, client_address, city, items, discount, total } = req.body;
+  const { rows } = await db.query(
+    `UPDATE estimates SET client_name = $1, client_phone = $2, client_address = $3, city = $4,
+       items = $5, discount = $6, total = $7, updated_at = NOW() WHERE id = $8 RETURNING *`,
+    [client_name ?? est.client_name, client_phone ?? est.client_phone, client_address ?? est.client_address,
+     city ?? est.city, JSON.stringify(items ?? est.items ?? []), discount ?? est.discount ?? 0, total ?? est.total ?? 0, req.params.id]
+  );
+  return rows[0];
+}));
 
-app.delete('/api/estimates/:id', auth, async (req, res) => {
-  try {
-    await pool.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
-    res.json({ success: true });
-  } catch (err) {
-    console.error('Delete estimate error:', err);
-    res.status(500).json({ error: 'Ошибка удаления' });
+app.post('/api/estimates', auth, syncWrite('Ошибка сохранения сметы', async (req, db) => {
+  const { client_name, client_phone, client_address, city, items, discount, total, request_id } = req.body;
+  if (request_id) await checkEstimateRequest(req, db, request_id);
+  await db.query("SELECT pg_advisory_xact_lock(hashtext('doorium.estimate_number'))");
+  const maxResult = await db.query("SELECT COALESCE(MAX(SUBSTRING(number FROM 5)::int), 0) AS max FROM estimates WHERE number ~ '^EST-[0-9]+$'");
+  const number = 'EST-' + String(parseInt(maxResult.rows[0].max) + 1).padStart(3, '0');
+  const { rows } = await db.query(
+    `INSERT INTO estimates (number, client_name, client_phone, client_address, city, items, discount, total, created_by, request_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+    [number, client_name, client_phone || null, client_address || null, city || null, JSON.stringify(items || []), discount || 0, total || 0, req.user.id, request_id || null]
+  );
+  return rows[0];
+}));
+
+app.delete('/api/estimates/:id', auth, syncWrite('Ошибка удаления сметы', async (req, db) => {
+  if (!['admin', 'manager'].includes(req.user.role)) rejectWrite(403, { error: 'Удаление доступно менеджеру и администратору' });
+  const { rows: [est] } = await db.query('SELECT * FROM estimates WHERE id = $1 FOR UPDATE', [req.params.id]);
+  if (est) {
+    checkVersion(req, est);
+    await db.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
   }
-});
+  return { success: true };
+}));
 
 // === Startup: check closed_at column ===
 (async () => {
@@ -1579,9 +1347,8 @@ app.post('/api/partner-form', async (req, res) => {
       [name, store_name, store_address, phone, email]
     );
 
-    await notifyManagersAndAdmins(pool,
-      `🤝 <b>Заявка на партнёрство</b>\n\nФИО: ${name}\nМагазин: ${store_name}\nАдрес: ${store_address}\nТелефон: ${phone}\nПочта: ${email}`
-    );
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'partner_form',
+      title: 'Заявка на партнёрство', body: 'Поступила новая заявка', url: '/admin/partners' }]);
 
     res.json({ success: true });
   } catch (err) {
@@ -1633,7 +1400,7 @@ app.post('/api/partner-forms/:id/approve', auth, async (req, res) => {
     const pin = generatePin();
 
     const { rows } = await pool.query(
-      'INSERT INTO users (name, phone, email, role, pin, active, notes) VALUES ($1, $2, $3, $4, $5, true, $6) RETURNING *',
+      'INSERT INTO users (name, phone, email, role, pin, active, notes) VALUES ($1, $2, $3, $4, $5, true, $6) RETURNING id, name, role, phone, email, notes, pin, active, created_at',
       [form.name, normalizedPhone, form.email || null, 'partner', pin, `Магазин: ${form.store_name}, Адрес: ${form.store_address}`]
     );
 
@@ -1666,36 +1433,46 @@ app.delete('/api/partner-forms/:id', auth, async (req, res) => {
 });
 
 // === Web Push Notifications ===
-if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
-  webpush.setVapidDetails(
-    'mailto:info@doorium.ru',
-    process.env.VAPID_PUBLIC_KEY,
-    process.env.VAPID_PRIVATE_KEY
-  );
-}
+// Каналы без ключей не блокируют другие уведомления и запуск API.
+push.ensureTables()
+  .then(() => console.log('Push tables ready, channels:', push.channels()))
+  .catch(err => console.error('Failed to prepare push tables:', err.message));
 
-(async () => {
+app.get('/api/push/vapid-public-key', auth, (req, res) => {
+  res.json({ publicKey: push.publicKey() });
+});
+
+// Мобильное приложение: регистрация и обновление устройства
+app.post('/api/push/register', auth, async (req, res) => {
+  const { device, error } = validateDevice(req.body);
+  if (error) return res.status(400).json({ error });
   try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS push_subscriptions (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        user_id UUID REFERENCES users(id) ON DELETE CASCADE NOT NULL,
-        endpoint TEXT UNIQUE NOT NULL,
-        keys_p256dh TEXT NOT NULL,
-        keys_auth TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT NOW()
-      )
-    `);
-    console.log('push_subscriptions table ready');
+    const id = await push.registerDevice(req.user.id, device);
+    res.json({ success: true, id });
   } catch (err) {
-    console.error('Failed to create push_subscriptions table:', err.message);
+    console.error('Push register error:', err.message);
+    res.status(500).json({ error: 'Ошибка регистрации устройства' });
   }
-})();
+});
+
+// Мобильное приложение: отвязка устройства при выходе из аккаунта
+app.post('/api/push/unregister', auth, async (req, res) => {
+  const deviceId = req.body && req.body.device_id;
+  if (typeof deviceId !== 'string' || !deviceId.trim() || deviceId.length > 200) return res.status(400).json({ error: 'Не передан device_id' });
+  try {
+    const found = await push.unregisterDevice(req.user.id, deviceId.trim());
+    if (!found) return res.status(404).json({ error: 'Устройство не найдено' });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Push unregister error:', err.message);
+    res.status(500).json({ error: 'Ошибка отвязки устройства' });
+  }
+});
 
 app.post('/api/push/subscribe', auth, async (req, res) => {
   try {
-    const { subscription } = req.body;
-    if (!subscription?.endpoint || !subscription?.keys) {
+    const { subscription } = req.body || {};
+    if (!validSubscription(subscription)) {
       return res.status(400).json({ error: 'Invalid subscription' });
     }
     await pool.query(
@@ -1706,73 +1483,61 @@ app.post('/api/push/subscribe', auth, async (req, res) => {
     );
     res.json({ success: true });
   } catch (err) {
-    console.error('Push subscribe error:', err);
+    console.error('Push subscribe error:', err.message);
     res.status(500).json({ error: 'Ошибка сохранения подписки' });
   }
 });
 
 app.post('/api/push/unsubscribe', auth, async (req, res) => {
   try {
-    const { endpoint } = req.body;
-    await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+    const { endpoint } = req.body || {};
+    if (typeof endpoint !== 'string' || !endpoint) return res.status(400).json({ error: 'Не передан endpoint' });
+    await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2', [endpoint, req.user.id]);
     res.json({ success: true });
   } catch (err) {
-    console.error('Push unsubscribe error:', err);
+    console.error('Push unsubscribe error:', err.message);
     res.status(500).json({ error: 'Ошибка удаления подписки' });
   }
 });
 
-async function sendPushToRoles(roles, payload) {
-  if (!process.env.VAPID_PUBLIC_KEY) return;
+// Тестовое PUSH-уведомление конкретному сотруднику (только админ)
+app.post('/api/admin/push-test', auth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
+  const { user_id, title, body } = req.body || {};
+  if (typeof user_id !== 'string' || !user_id.trim()) return res.status(400).json({ error: 'Укажите user_id' });
   try {
-    const placeholders = roles.map((_, i) => `$${i + 1}`).join(', ');
-    const { rows } = await pool.query(
-      `SELECT ps.endpoint, ps.keys_p256dh, ps.keys_auth
-       FROM push_subscriptions ps
-       JOIN users u ON u.id = ps.user_id
-       WHERE u.role IN (${placeholders}) AND u.active = true`,
-      roles
-    );
-    for (const row of rows) {
-      try {
-        await webpush.sendNotification(
-          { endpoint: row.endpoint, keys: { p256dh: row.keys_p256dh, auth: row.keys_auth } },
-          JSON.stringify(payload)
-        );
-      } catch (err) {
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [row.endpoint]);
-        }
-      }
-    }
+    const results = await push.sendToUsers([user_id], {
+      event: 'test',
+      title: typeof title === 'string' && title ? title.slice(0, 100) : 'Проверка уведомлений',
+      body: typeof body === 'string' && body ? body.slice(0, 300) : 'Тестовое уведомление Doorium CRM',
+      url: '/login',
+    }, { attempts: 1 }); // без повторов: администратор ждёт ответ на экране
+    res.json({ sent: results.filter((r) => r.status === 'sent').length, results: results.map(({ user_id: _u, ...r }) => r), channels: push.channels() });
   } catch (err) {
-    console.error('sendPushToRoles error:', err.message);
+    console.error('Push test error:', err.message);
+    res.status(500).json({ error: 'Ошибка отправки уведомления' });
   }
-}
+});
 
-async function sendPushToUser(userId, payload) {
-  if (!process.env.VAPID_PUBLIC_KEY) return;
+// Журнал отправленных уведомлений и ошибок (только админ)
+app.get('/api/admin/push-log', auth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Доступ запрещён' });
   try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+    const params = [limit];
+    let where = '';
+    if (req.query.user_id) { params.push(String(req.query.user_id)); where = 'WHERE l.user_id::text = $2'; }
     const { rows } = await pool.query(
-      'SELECT endpoint, keys_p256dh, keys_auth FROM push_subscriptions WHERE user_id = $1',
-      [userId]
+      `SELECT l.id, l.created_at, l.user_id, u.name AS user_name, l.channel, l.event, l.request_id, l.title, l.status, l.attempts, l.error
+       FROM push_log l LEFT JOIN users u ON u.id = l.user_id ${where} ORDER BY l.created_at DESC LIMIT $1`,
+      params
     );
-    for (const row of rows) {
-      try {
-        await webpush.sendNotification(
-          { endpoint: row.endpoint, keys: { p256dh: row.keys_p256dh, auth: row.keys_auth } },
-          JSON.stringify(payload)
-        );
-      } catch (err) {
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [row.endpoint]);
-        }
-      }
-    }
+    res.json(rows);
   } catch (err) {
-    console.error('sendPushToUser error:', err.message);
+    console.error('Push log read error:', err.message);
+    res.status(500).json({ error: 'Ошибка загрузки журнала' });
   }
-}
+});
 
 // === Bridge API (inter-CRM exchange) ===
 const BRIDGE_API_KEY = process.env.BRIDGE_API_KEY;
@@ -1796,6 +1561,45 @@ function absolutizeBridgePhotos(photos, baseUrl) {
     if (!photo || typeof photo !== 'object') return photo;
     return { ...photo, url: normalizeUrl(photo.url) };
   });
+}
+
+function bridgePayload(request) {
+  return {
+    source_system: LOCAL_SYSTEM_NAME,
+    source_id: request.id,
+    source_number: request.number,
+    status: request.status,
+    notes: request.notes,
+    amount: request.amount,
+    // pg возвращает SQL DATE в местном часовом поясе, без сдвига дня при сериализации в UTC.
+    agreed_date: request.agreed_date instanceof Date
+      ? request.agreed_date.toLocaleDateString('sv-SE') : request.agreed_date,
+    work_description: request.work_description,
+    status_comment: request.status_comment,
+    client_name: request.client_name,
+    client_phone: request.client_phone,
+    client_address: request.client_address,
+    city: request.city,
+    type: request.type,
+    extra_name: request.extra_name,
+    extra_phone: request.extra_phone,
+    interior_doors: request.interior_doors,
+    entrance_doors: request.entrance_doors,
+    partitions: request.partitions,
+    entrance_panels: request.entrance_panels,
+    baseboard_meters: request.baseboard_meters,
+    portals: request.portals,
+    penals: request.pencil_cases,
+    closed_at: request.closed_at,
+    photos: absolutizeBridgePhotos(request.photos, OWN_PUBLIC_API_URL),
+  };
+}
+
+function incomingBridgePhotos(photos, system = REMOTE_SYSTEM_NAME) {
+  const base = system === 'primedoor'
+    ? (process.env.PRIMEDOOR_API_URL || 'https://api.primedoor.ru')
+    : (process.env.DOORIUM_API_URL || 'https://api.doorium.ru');
+  return absolutizeBridgePhotos(photos, base);
 }
 
 function bridgeSystemLabel(system) {
@@ -1838,8 +1642,19 @@ async function bridgeRequest(method, url, apiKey, payload) {
     headers: bridgeHeaders(apiKey, payload !== undefined),
     ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
   });
-  const data = await response.json().catch(() => ({}));
-  return { ok: response.ok, status: response.status, data };
+  const data = await response.json().catch(() => null);
+  // Старые версии CRM отвечают HTTP 200 и при отказе от удалённой заявки.
+  if (data?.blocked) {
+    return { ok: false, status: 409, data: { ...data, error: 'Заявка отклонена во внешней CRM' } };
+  }
+  if (!response.ok) return { ok: false, status: response.status, data };
+  const confirmed = method === 'GET'
+    ? typeof data?.status === 'string' && data.status.trim()
+    : data?.id || data?.external_id || data?.success === true || data?.updated === true || data?.ok === true;
+  if (!confirmed || data.error || data.success === false || data.ok === false) {
+    return { ok: false, status: 502, data: { error: 'Внешняя CRM не подтвердила операцию' } };
+  }
+  return { ok: true, status: response.status, data };
 }
 
 function buildBridgeUpdate(fieldsPayload = {}, includeUpdatedAt = false) {
@@ -1860,12 +1675,18 @@ function buildBridgeUpdate(fieldsPayload = {}, includeUpdatedAt = false) {
   if (fieldsPayload.status_comment !== undefined) setField('status_comment', fieldsPayload.status_comment);
   if (fieldsPayload.client_name !== undefined) setField('client_name', fieldsPayload.client_name);
   if (fieldsPayload.client_phone !== undefined) setField('client_phone', normalizePhone(fieldsPayload.client_phone) || fieldsPayload.client_phone);
-  if (fieldsPayload.client_address !== undefined) setField('client_address', fieldsPayload.client_address);
+  if (fieldsPayload.client_address !== undefined) setField('client_address', fieldsPayload.client_address ?? '');
+  if (fieldsPayload.extra_name !== undefined) setField('extra_name', fieldsPayload.extra_name);
+  if (fieldsPayload.extra_phone !== undefined) setField('extra_phone', normalizePhone(fieldsPayload.extra_phone) || fieldsPayload.extra_phone);
   if (fieldsPayload.city !== undefined) setField('city', fieldsPayload.city);
   if (fieldsPayload.type !== undefined) setField('type', fieldsPayload.type);
   if (fieldsPayload.interior_doors !== undefined) setField('interior_doors', fieldsPayload.interior_doors);
   if (fieldsPayload.entrance_doors !== undefined) setField('entrance_doors', fieldsPayload.entrance_doors);
   if (fieldsPayload.partitions !== undefined) setField('partitions', fieldsPayload.partitions);
+  for (const name of ['entrance_panels', 'baseboard_meters', 'portals']) {
+    if (fieldsPayload[name] !== undefined) setField(name, fieldsPayload[name]);
+  }
+  if (fieldsPayload.penals !== undefined) setField('pencil_cases', fieldsPayload.penals);
   if (fieldsPayload.photos !== undefined) {
     fields.push(`photos = $${idx++}::jsonb`);
     values.push(JSON.stringify(fieldsPayload.photos ?? []));
@@ -1877,25 +1698,41 @@ function buildBridgeUpdate(fieldsPayload = {}, includeUpdatedAt = false) {
 }
 
 async function applyBridgeUpdateToRequest(requestId, payload, includeUpdatedAt = false) {
-  // Fetch current status to handle closed_at transitions on bridge-driven status changes
-  const cur = await pool.query('SELECT status, closed_at FROM requests WHERE id = $1', [requestId]);
-  const prev = cur.rows[0];
-  const enriched = { ...payload };
-  if (prev && hasClosedAtColumn && enriched.status !== undefined && enriched.status !== null && enriched.status !== '') {
-    if (enriched.status === 'closed' && prev.status !== 'closed' && !Object.prototype.hasOwnProperty.call(enriched, 'closed_at')) {
-      enriched.closed_at = new Date().toISOString();
+  // Параллельный повтор ждёт фиксации первого запроса. Уведомляем по факту изменения.
+  const db = await pool.connect();
+  let before, after;
+  try {
+    await db.query('BEGIN');
+    const current = await db.query('SELECT * FROM requests WHERE id = $1 FOR UPDATE', [requestId]);
+    before = current.rows[0];
+    if (!before || before.external_system !== REMOTE_SYSTEM_NAME || !before.external_id ||
+        (payload.source_id && payload.source_id !== before.external_id) ||
+        (payload.source_system && payload.source_system !== before.external_system)) {
+      await db.query('ROLLBACK');
+      return null;
     }
-    if (enriched.status !== 'closed' && prev.status === 'closed') {
-      enriched.closed_at = null;
+    const enriched = { ...payload };
+    if (enriched.photos !== undefined) enriched.photos = incomingBridgePhotos(enriched.photos, enriched.source_system);
+    if (!hasClosedAtColumn) delete enriched.closed_at;
+    if (hasClosedAtColumn && enriched.status && enriched.status !== before.status) {
+      if (enriched.status === 'closed') enriched.closed_at ||= new Date().toISOString();
+      else if (before.status === 'closed') enriched.closed_at = null;
     }
+    const { fields, values, nextIndex } = buildBridgeUpdate(enriched, includeUpdatedAt);
+    const result = await db.query(
+      `UPDATE requests SET ${fields.join(', ')} WHERE id = $${nextIndex} RETURNING *`,
+      [...values, requestId]
+    );
+    after = result.rows[0];
+    await db.query('COMMIT');
+  } catch (err) {
+    await db.query('ROLLBACK');
+    throw err;
+  } finally {
+    db.release();
   }
-  const { fields, values, nextIndex } = buildBridgeUpdate(enriched, includeUpdatedAt);
-  values.push(requestId);
-  const { rows } = await pool.query(
-    `UPDATE requests SET ${fields.join(', ')} WHERE id = $${nextIndex} RETURNING *`,
-    values
-  );
-  return rows[0] || null;
+  if (after) publishUpdate(before, after, 'bridge');
+  return after || null;
 }
 
 // Auto-add external columns if missing
@@ -1913,7 +1750,7 @@ async function applyBridgeUpdateToRequest(requestId, payload, includeUpdatedAt =
 })();
 
 // Auto-add comments table / extra request+estimate columns if missing
-(async () => {
+const commentsReady = (async () => {
   try {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS request_comments (
@@ -1945,8 +1782,18 @@ async function applyBridgeUpdateToRequest(requestId, payload, includeUpdatedAt =
       ALTER TABLE estimates ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
     `);
     console.log('Comments and extra columns ensured');
+    return true;
   } catch (err) {
-    console.error('Comments/extra columns error:', err.message);
+    // If migrations ran as the owner, the API only needs DML rights to use the bridge.
+    try {
+      await pool.query('SELECT external_id, external_system, edited_at, is_deleted FROM request_comments LIMIT 0');
+      await pool.query('SELECT entrance_panels, baseboard_meters, portals, pencil_cases, parent_request_id FROM requests LIMIT 0');
+      await pool.query('SELECT client_phone, city, updated_at FROM estimates LIMIT 0');
+      return true;
+    } catch {
+      console.error('Comments/extra columns error:', err.message);
+      return false;
+    }
   }
 })();
 
@@ -1963,28 +1810,7 @@ async function bridgeAutoSync(requestId) {
       return;
     }
 
-    const payload = {
-      source_system: LOCAL_SYSTEM_NAME,
-      source_id: request.id,
-      status: request.status,
-      notes: request.notes,
-      amount: request.amount,
-      agreed_date: request.agreed_date,
-      work_description: request.work_description,
-      status_comment: request.status_comment,
-      client_name: request.client_name,
-      client_phone: request.client_phone,
-      client_address: request.client_address,
-      city: request.city,
-      type: request.type,
-      extra_name: request.extra_name,
-      extra_phone: request.extra_phone,
-      interior_doors: request.interior_doors,
-      entrance_doors: request.entrance_doors,
-      partitions: request.partitions,
-      closed_at: request.closed_at,
-      photos: absolutizeBridgePhotos(request.photos, OWN_PUBLIC_API_URL),
-    };
+    const payload = bridgePayload(request);
 
     const attempts = [];
     if (request.external_id) {
@@ -2010,6 +1836,10 @@ async function bridgeAutoSync(requestId) {
     for (const attempt of attempts) {
       const result = await bridgeRequest(attempt.method, attempt.url, target.key, attempt.payload);
       if (result.ok) {
+        const confirmedId = result.data?.id || result.data?.external_id;
+        if (confirmedId && request.external_id && confirmedId !== request.external_id) {
+          throw new Error('Получено подтверждение для другой заявки');
+        }
         if (result.data?.blocked) {
           throw new Error(`Обновление отклонено внешней CRM: ${result.data.reason || 'blocked'}`);
         }
@@ -2050,48 +1880,26 @@ app.post('/api/bridge/send/:id', auth, async (req, res) => {
       return res.status(400).json({ error: `Заявка уже передана в ${bridgeSystemLabel(REMOTE_SYSTEM_NAME)}` });
     }
 
-    const payload = {
-      source_system: LOCAL_SYSTEM_NAME,
-      source_id: request.id,
-      number: request.number,
-      type: request.type,
-      status: request.status,
-      client_name: request.client_name,
-      client_phone: request.client_phone,
-      client_address: request.client_address,
-      city: request.city,
-      extra_name: request.extra_name,
-      extra_phone: request.extra_phone,
-      work_description: request.work_description,
-      notes: request.notes,
-      photos: absolutizeBridgePhotos(request.photos, OWN_PUBLIC_API_URL),
-      interior_doors: request.interior_doors,
-      entrance_doors: request.entrance_doors,
-      partitions: request.partitions,
-      agreed_date: request.agreed_date,
-      amount: request.amount,
-    };
-
-    const response = await fetch(`${BRIDGE_REMOTE_API_URL}/api/bridge/receive`, {
-      method: 'POST',
-      headers: bridgeHeaders(BRIDGE_REMOTE_API_KEY),
-      body: JSON.stringify(payload),
-    });
-
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'Ошибка внешней CRM');
+    const payload = { ...bridgePayload(request), number: request.number };
+    const result = await bridgeRequest('POST', `${BRIDGE_REMOTE_API_URL}/api/bridge/receive`, BRIDGE_REMOTE_API_KEY, payload);
+    const externalId = result.data?.id || result.data?.external_id;
+    if (!result.ok || typeof externalId !== 'string' || !externalId.trim()) {
+      return res.status(result.status === 409 ? 409 : 502).json({
+        error: result.data?.error || 'Внешняя CRM не вернула номер принятой заявки',
+      });
+    }
 
     await pool.query(
       'UPDATE requests SET external_id = $1, external_system = $2, external_synced_at = NOW() WHERE id = $3',
-      [data.id, REMOTE_SYSTEM_NAME, request.id]
+      [externalId, REMOTE_SYSTEM_NAME, request.id]
     );
     bridgePushAllComments(request.id).catch(err => console.error('Bridge comments push error:', err.message));
 
     const updated = await pool.query('SELECT * FROM requests WHERE id = $1', [request.id]);
 
-    await notifyManagersAndAdmins(pool,
-      `🔗 <b>Заявка передана в ${bridgeSystemLabel(REMOTE_SYSTEM_NAME)}</b>\n\nЗаявка: ${request.number}\nКлиент: ${request.client_name}\n\nДанные синхронизированы.`
-    );
+    push.dispatch([{ roles: ['admin', 'manager'], event: 'bridge_sent',
+      title: `Заявка передана в ${bridgeSystemLabel(REMOTE_SYSTEM_NAME)}`, body: `Заявка ${request.number}`,
+      request_id: request.id, request_number: request.number, url: `/admin/requests?open=${request.id}` }]);
 
     res.json(updated.rows[0]);
   } catch (err) {
@@ -2109,18 +1917,13 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
       return res.status(400).json({ error: 'Обязательные поля: source_system, source_id, client_name, client_phone' });
     }
 
-    const remoteBase = (source_system === 'primedoor'
-      ? (process.env.PRIMEDOOR_API_URL || 'https://api.primedoor.ru')
-      : (process.env.DOORIUM_API_URL || 'https://api.doorium.ru')).replace(/\/$/, '');
-    const photos = absolutizeBridgePhotos(rawPhotos, remoteBase);
-
     // Check blacklist — don't recreate deleted bridged requests
     const rejected = await pool.query(
       'SELECT 1 FROM bridge_rejected WHERE external_id = $1 AND external_system = $2',
       [source_id, source_system]
     );
     if (rejected.rows.length > 0) {
-      return res.json({ blocked: true, reason: 'rejected', source_id });
+      return res.status(409).json({ blocked: true, reason: 'rejected', source_id, error: 'Ранее удалённая заявка отклонена' });
     }
 
     const existing = await pool.query(
@@ -2129,45 +1932,28 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
     );
 
     if (existing.rows.length > 0) {
-      const updated = await applyBridgeUpdateToRequest(existing.rows[0].id, {
-        status: extStatus,
-        notes,
-        amount,
-        agreed_date,
-        work_description,
-        status_comment,
-        client_name,
-        client_phone,
-        client_address,
-        city,
-        type,
-        interior_doors,
-        entrance_doors,
-        partitions,
-        photos,
-      }, true);
-      return res.json({ id: existing.rows[0].id, number: updated?.number || existing.rows[0].number, updated: true });
+      const updated = await applyBridgeUpdateToRequest(existing.rows[0].id, req.body, true);
+      if (!updated) return res.status(404).json({ error: 'Заявка не найдена' });
+      return res.json({ id: updated.id, number: updated.number, updated: true });
     }
 
     const countResult = await pool.query("SELECT COALESCE(MAX(CAST(SUBSTRING(number FROM 5) AS INTEGER)), 0) AS count FROM requests");
     const newNumber = 'REQ-' + String(parseInt(countResult.rows[0].count) + 1).padStart(3, '0');
     const normalizedPhone = normalizePhone(client_phone) || client_phone;
+    const photos = incomingBridgePhotos(rawPhotos, source_system);
 
     const { rows } = await pool.query(
-      `INSERT INTO requests (number, client_name, client_phone, client_address, city, type, status, work_description, notes, extra_name, extra_phone, photos, interior_doors, entrance_doors, partitions, agreed_date, amount, status_comment, source, external_id, external_system, external_synced_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18, 'bridge', $19, $20, NOW()) RETURNING *`,
-      [newNumber, client_name, normalizedPhone, client_address || '', city || null, type || 'measurement', extStatus || 'new', work_description || null, notes || null, extra_name || null, extra_phone ? (normalizePhone(extra_phone) || extra_phone) : null, photos ? JSON.stringify(photos) : '[]', interior_doors || null, entrance_doors || null, partitions || null, agreed_date || null, amount || null, status_comment || null, source_id, source_system]
+      `INSERT INTO requests (number, client_name, client_phone, client_address, city, type, status, work_description, notes, extra_name, extra_phone, photos, interior_doors, entrance_doors, partitions, agreed_date, amount, status_comment, source, external_id, external_system, external_synced_at, entrance_panels, baseboard_meters, portals, pencil_cases${hasClosedAtColumn ? ', closed_at' : ''})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18, 'bridge', $19, $20, NOW(), $21, $22, $23, $24${hasClosedAtColumn ? ', $25' : ''}) RETURNING *`,
+      [newNumber, client_name, normalizedPhone, client_address ?? '', city ?? null, type || 'measurement', extStatus || 'new',
+        work_description ?? null, notes ?? null, extra_name ?? null, normalizePhone(extra_phone) ?? null,
+        JSON.stringify(photos ?? []), interior_doors ?? null, entrance_doors ?? null, partitions ?? null,
+        agreed_date || null, amount ?? null, status_comment ?? null, source_id, source_system,
+        req.body.entrance_panels ?? null, req.body.baseboard_meters ?? null, req.body.portals ?? null, req.body.penals ?? null,
+        ...(hasClosedAtColumn ? [extStatus === 'closed' ? (req.body.closed_at || new Date().toISOString()) : null] : [])]
     );
 
-    await notifyManagersAndAdmins(pool,
-      `🔗 <b>Заявка из ${bridgeSystemLabel(source_system)}</b>\n\n№ ${newNumber}\nКлиент: ${client_name}\nТелефон: ${normalizedPhone}\nАдрес: ${client_address || '—'}\n\n👉 <a href="${SITE_URL}/login">Открыть в кабинете</a>`
-    );
-    await sendPushToRoles(['admin', 'manager'], {
-      title: `Заявка из ${bridgeSystemLabel(source_system)}`,
-      body: `${client_name} — ${client_address || ''}`,
-      url: `/admin/requests?search=${encodeURIComponent(newNumber)}`,
-    });
-
+    publishRequestCreated(rows[0], null, bridgeSystemLabel(source_system));
     res.json({ id: rows[0].id, number: newNumber });
   } catch (err) {
     console.error('Bridge receive error:', err);
@@ -2179,10 +1965,13 @@ app.post('/api/bridge/receive', bridgeAuth, async (req, res) => {
 app.put('/api/bridge/update/:id', bridgeAuth, async (req, res) => {
   try {
     const requestedId = req.params.id;
-    // Check blacklist
-    const rejected = await pool.query('SELECT 1 FROM bridge_rejected WHERE external_id = $1', [requestedId]);
+    // PrimeDoor puts our id in the path, but we store its id in bridge_rejected.
+    const rejected = await pool.query(
+      'SELECT 1 FROM bridge_rejected WHERE external_system = $1 AND external_id IN ($2, $3)',
+      [REMOTE_SYSTEM_NAME, req.body.source_id || null, requestedId]
+    );
     if (rejected.rows.length > 0) {
-      return res.json({ blocked: true, reason: 'rejected', external_id: requestedId });
+      return res.status(409).json({ blocked: true, reason: 'rejected', external_id: requestedId, error: 'Ранее удалённая заявка отклонена' });
     }
 
     let lookup = await pool.query('SELECT id FROM requests WHERE id = $1', [requestedId]);
@@ -2192,7 +1981,8 @@ app.put('/api/bridge/update/:id', bridgeAuth, async (req, res) => {
     if (!lookup.rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
 
     const updated = await applyBridgeUpdateToRequest(lookup.rows[0].id, req.body, true);
-    return res.json(updated);
+    if (!updated) return res.status(404).json({ error: 'Заявка не найдена' });
+    return res.json({ id: updated.id, number: updated.number, updated: true });
   } catch (err) {
     console.error('Bridge update error:', err);
     return res.status(500).json({ error: 'Ошибка обновления' });
@@ -2209,15 +1999,10 @@ app.get('/api/bridge/status/:externalId', bridgeAuth, async (req, res) => {
     if (!result.rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
 
     const request = result.rows[0];
-    return res.json({
-      status: request.status,
-      agreed_date: request.agreed_date,
-      amount: request.amount,
-      status_comment: request.status_comment,
-      notes: request.notes,
-      work_description: request.work_description,
-      updated_at: request.updated_at,
-    });
+    if (request.external_system !== REMOTE_SYSTEM_NAME || !request.external_id) {
+      return res.status(404).json({ error: 'Заявка не связана с внешней CRM' });
+    }
+    return res.json({ ...bridgePayload(request), updated_at: request.updated_at });
   } catch (err) {
     console.error('Bridge status GET error:', err);
     return res.status(500).json({ error: 'Ошибка получения статуса' });
@@ -2240,22 +2025,10 @@ app.get('/api/bridge/fetch', bridgeAuth, async (req, res) => {
     if (!rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
 
     const request = rows[0];
-    res.json({
-      status: request.status,
-      notes: request.notes,
-      amount: request.amount,
-      agreed_date: request.agreed_date,
-      work_description: request.work_description,
-      status_comment: request.status_comment,
-      client_name: request.client_name,
-      client_phone: request.client_phone,
-      client_address: request.client_address,
-      interior_doors: request.interior_doors,
-      entrance_doors: request.entrance_doors,
-      partitions: request.partitions,
-      photos: absolutizeBridgePhotos(request.photos, OWN_PUBLIC_API_URL),
-      updated_at: request.updated_at,
-    });
+    if (request.external_system !== REMOTE_SYSTEM_NAME || !request.external_id) {
+      return res.status(404).json({ error: 'Заявка не связана с внешней CRM' });
+    }
+    return res.json({ ...bridgePayload(request), updated_at: request.updated_at });
   } catch (err) {
     console.error('Bridge fetch error:', err);
     res.status(500).json({ error: 'Ошибка получения данных' });
@@ -2265,7 +2038,7 @@ app.get('/api/bridge/fetch', bridgeAuth, async (req, res) => {
 // Receive status update from external system
 app.put('/api/bridge/status', bridgeAuth, async (req, res) => {
   try {
-    const { source_system, source_id, status, notes, amount, agreed_date, work_description, status_comment } = req.body;
+    const { source_system, source_id } = req.body;
     if (!source_system || !source_id) {
       return res.status(400).json({ error: 'source_system и source_id обязательны' });
     }
@@ -2276,16 +2049,9 @@ app.put('/api/bridge/status', bridgeAuth, async (req, res) => {
     );
     if (!rows.length) return res.status(404).json({ error: 'Заявка не найдена' });
 
-    const updated = await applyBridgeUpdateToRequest(rows[0].id, {
-      status,
-      notes,
-      amount,
-      agreed_date,
-      work_description,
-      status_comment,
-    }, true);
-
-    res.json(updated);
+    const updated = await applyBridgeUpdateToRequest(rows[0].id, req.body, true);
+    if (!updated) return res.status(404).json({ error: 'Заявка не найдена' });
+    res.json({ id: updated.id, number: updated.number, updated: true });
   } catch (err) {
     console.error('Bridge status error:', err);
     res.status(500).json({ error: 'Ошибка обновления' });
@@ -2324,6 +2090,9 @@ app.post('/api/bridge/sync/:id', auth, async (req, res) => {
     if (statusResult?.ok) {
       remote = statusResult.data;
     } else {
+      if (![404, 405].includes(statusResult?.status)) {
+        throw new Error(statusResult?.data?.error || 'Ошибка получения данных из внешней CRM');
+      }
       const fallback = await bridgeRequest(
         'GET',
         `${target.url}/api/bridge/fetch?source_system=${encodeURIComponent(LOCAL_SYSTEM_NAME)}&source_id=${encodeURIComponent(request.id)}`,
@@ -2337,6 +2106,7 @@ app.post('/api/bridge/sync/:id', auth, async (req, res) => {
     }
 
     const updated = await applyBridgeUpdateToRequest(request.id, remote, true);
+    if (!updated) return res.status(404).json({ error: 'Заявка не найдена' });
     // Дотолкать все локальные комментарии (идемпотентно)
     bridgePushAllComments(request.id).catch(err => console.error('Bridge comments push error:', err.message));
     res.json(updated);
@@ -2347,91 +2117,17 @@ app.post('/api/bridge/sync/:id', auth, async (req, res) => {
 });
 
 // === Bridge comments (двусторонняя синхронизация комментариев) ===
-async function bridgePushComment(commentRow, action = 'upsert') {
-  try {
-    if (!commentRow || commentRow.external_system) return; // не отправляем обратно пришедшие извне
-    const { rows } = await pool.query('SELECT id, external_id, external_system FROM requests WHERE id = $1', [commentRow.request_id]);
-    const request = rows[0];
-    if (!request || !request.external_id) return;
-    const target = resolveBridgeTarget(request.external_system);
-    if (!target) return;
-    const result = await bridgeRequest('POST', `${target.url}/api/bridge/comments`, target.key, {
-      action,
-      source_system: LOCAL_SYSTEM_NAME,
-      source_request_id: request.id,
-      target_request_id: request.external_id,
-      comment_id: commentRow.id,
-      author_name: commentRow.author_name || null,
-      author_role: commentRow.author_role || null,
-      stage: commentRow.stage,
-      text: commentRow.text,
-      is_deleted: !!commentRow.is_deleted,
-      created_at: commentRow.created_at,
-    });
-    if (!result.ok) console.error('Bridge comment push failed:', result.status, result.data?.error);
-  } catch (err) {
-    console.error('Bridge comment push error:', err.message);
-  }
-}
-
-async function bridgePushAllComments(requestId) {
-  const { rows } = await pool.query(
-    'SELECT * FROM request_comments WHERE request_id = $1 AND external_system IS NULL ORDER BY created_at ASC',
-    [requestId]
-  );
-  for (const c of rows) await bridgePushComment(c, c.is_deleted ? 'delete' : 'upsert');
-}
-
-app.post('/api/bridge/comments', bridgeAuth, async (req, res) => {
-  try {
-    const { action, source_system, source_request_id, target_request_id, comment_id, author_name, author_role, stage, text, created_at } = req.body || {};
-    if (!source_system || !comment_id) return res.status(400).json({ error: 'source_system и comment_id обязательны' });
-
-    let reqRow = null;
-    if (target_request_id) {
-      const r = await pool.query('SELECT id FROM requests WHERE id::text = $1', [String(target_request_id)]);
-      reqRow = r.rows[0] || null;
-    }
-    if (!reqRow && source_request_id) {
-      const r = await pool.query('SELECT id FROM requests WHERE external_id = $1 AND external_system = $2', [String(source_request_id), source_system]);
-      reqRow = r.rows[0] || null;
-    }
-    if (!reqRow) return res.status(404).json({ error: 'Заявка не найдена' });
-
-    const existing = await pool.query(
-      'SELECT id FROM request_comments WHERE external_id = $1 AND external_system = $2',
-      [String(comment_id), source_system]
-    );
-
-    if (action === 'delete') {
-      if (existing.rows.length) await pool.query('DELETE FROM request_comments WHERE id = $1', [existing.rows[0].id]);
-      return res.json({ success: true, deleted: true });
-    }
-
-    const cleanText = typeof text === 'string' ? text.trim().slice(0, 5000) : '';
-    if (!cleanText) return res.status(400).json({ error: 'Комментарий пустой' });
-    const cleanStage = COMMENT_STAGES.includes(stage) ? stage : 'general';
-    const label = `${author_name || 'Без имени'} (${bridgeSystemLabel(source_system)})`;
-
-    if (existing.rows.length) {
-      await pool.query(
-        'UPDATE request_comments SET text = $1, stage = $2, author_name = $3, updated_at = NOW(), edited_at = NOW() WHERE id = $4',
-        [cleanText, cleanStage, label, existing.rows[0].id]
-      );
-      return res.json({ success: true, id: existing.rows[0].id, updated: true });
-    }
-
-    const { rows } = await pool.query(
-      `INSERT INTO request_comments (request_id, author_id, author_name, author_role, stage, text, created_at, external_id, external_system)
-       VALUES ($1, NULL, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7, $8) RETURNING id`,
-      [reqRow.id, label, author_role || null, cleanStage, cleanText, created_at || null, String(comment_id), source_system]
-    );
-    res.json({ success: true, id: rows[0].id, created: true });
-  } catch (err) {
-    console.error('Bridge comments receive error:', err);
-    res.status(500).json({ error: 'Ошибка приёма комментария' });
-  }
+const commentsBridge = require('./bridgeComments').createBridge({
+  pool, local: LOCAL_SYSTEM_NAME, remote: REMOTE_SYSTEM_NAME, url: BRIDGE_REMOTE_API_URL,
+  key: BRIDGE_REMOTE_API_KEY, notify: publishComment,
 });
+commentsReady.then(ok => ok && commentsBridge.start())
+  .catch(err => console.error('Bridge comments unavailable:', err.message));
+app.post('/api/bridge/comments', bridgeAuth, commentsBridge.handle);
+
+// Уведомляем обработчик очереди только после сохранения. В случае сбоя остаётся запись в БД.
+function bridgePushComment() { commentsBridge.kick(); }
+function bridgePushAllComments(id) { return commentsBridge.replay(id); }
 
 // === Availability (employee schedule grid) ===
 app.get('/api/availability', auth, async (req, res) => {

@@ -14,6 +14,8 @@ export interface RequestComment {
   text: string;
   created_at: string;
   updated_at?: string | null;
+  is_external?: boolean;
+  is_deleted?: boolean;
 }
 
 const roleLabels: Record<string, string> = {
@@ -33,6 +35,7 @@ interface Props {
   currentUserRole?: string;
   /** какая колонка активна по умолчанию (тип заявки) */
   defaultStage?: "measurement" | "installation" | "general";
+  readOnly?: boolean;
 }
 
 const STAGES: { key: "measurement" | "installation"; label: string }[] = [
@@ -40,22 +43,29 @@ const STAGES: { key: "measurement" | "installation"; label: string }[] = [
   { key: "installation", label: "Монтаж" },
 ];
 
-const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultStage = "general" }: Props) => {
+const RequestComments = (props: Props) => <CommentThread key={props.requestId} {...props} />;
+
+const CommentThread = ({ requestId, currentUserId, currentUserRole, defaultStage = "general", readOnly }: Props) => {
   const [comments, setComments] = useState<RequestComment[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sending, setSending] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
 
   const isModerator = currentUserRole === "admin" || currentUserRole === "manager";
+  const isMeasurer = currentUserRole === "measurer";
+  const visibleStages = isMeasurer ? STAGES.slice(0, 1) : STAGES;
 
   const load = useCallback(async () => {
+    setLoading(true);
+    setFailed(false);
     try {
       const data = await api<RequestComment[]>(`/api/requests/${requestId}/comments`, { auth: true });
-      setComments(data);
+      setComments(data.filter((c) => !c.is_deleted));
     } catch {
-      // молча: у роли может не быть доступа
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -63,7 +73,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
 
   useEffect(() => { load(); }, [load]);
 
-  const canModify = (c: RequestComment) => isModerator || (!!c.author_id && c.author_id === currentUserId);
+  const canModify = (c: RequestComment) => !c.is_external && (isModerator || (!!c.author_id && c.author_id === currentUserId));
 
   const handleAdd = async (stage: "measurement" | "installation") => {
     const text = (drafts[stage] || "").trim();
@@ -106,6 +116,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
   };
 
   const renderColumn = (stage: "measurement" | "installation", label: string) => {
+    const canWrite = !readOnly && (currentUserRole !== "installer" || stage === "installation");
     const list = comments.filter((c) =>
       c.stage === stage || (stage === defaultStage && c.stage === "general")
     );
@@ -126,7 +137,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
                   {formatDateTime(c.created_at)}
                   {c.updated_at ? " (изменён)" : ""}
                 </p>
-                {canModify(c) && editingId !== c.id && (
+                {canWrite && canModify(c) && editingId !== c.id && (
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       onClick={() => { setEditingId(c.id); setEditText(c.text); }}
@@ -145,10 +156,11 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
                   </div>
                 )}
               </div>
-              {editingId === c.id ? (
+              {canWrite && canModify(c) && editingId === c.id ? (
                 <div className="mt-1.5 space-y-1.5">
                   <textarea
                     value={editText}
+                    maxLength={5000}
                     onChange={(e) => setEditText(e.target.value)}
                     rows={3}
                     className="w-full px-2 py-1.5 rounded-lg border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
@@ -168,9 +180,10 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
             </div>
           ))}
         </div>
-        <div className="p-3 border-t border-border space-y-2">
+        {canWrite && <div className="p-3 border-t border-border space-y-2">
           <textarea
             value={drafts[stage] || ""}
+            maxLength={5000}
             onChange={(e) => setDrafts((prev) => ({ ...prev, [stage]: e.target.value }))}
             rows={2}
             placeholder={`Комментарий к ${label.toLowerCase()}у...`}
@@ -184,7 +197,7 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
             {sending === stage ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
             Добавить
           </button>
-        </div>
+        </div>}
       </div>
     );
   };
@@ -197,9 +210,16 @@ const RequestComments = ({ requestId, currentUserId, currentUserRole, defaultSta
     );
   }
 
+  if (failed) return (
+    <p className="text-sm text-muted-foreground">
+      Не удалось загрузить комментарии.{" "}
+      <button type="button" className="text-primary" onClick={load}>Повторить</button>
+    </p>
+  );
+
   return (
-    <div className="grid gap-3 md:grid-cols-2">
-      {STAGES.map((s) => renderColumn(s.key, s.label))}
+    <div className={isMeasurer ? "grid gap-3" : "grid gap-3 md:grid-cols-2"}>
+      {visibleStages.map((s) => renderColumn(s.key, s.label))}
     </div>
   );
 };

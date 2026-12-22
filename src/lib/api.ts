@@ -16,6 +16,7 @@ interface ApiOptions {
   method?: string;
   body?: any;
   auth?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function api<T = any>(endpoint: string, options: ApiOptions = {}): Promise<T> {
@@ -36,6 +37,7 @@ export async function api<T = any>(endpoint: string, options: ApiOptions = {}): 
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
+    signal: options.signal,
   });
 
   const data = await res.json();

@@ -2,16 +2,36 @@
 
 ## Требования
 - Ubuntu 22/24 с root-доступом
-- Node.js 20+
+- Node.js 22+
 - PostgreSQL 15+
 - Nginx (reverse proxy)
 - S3-совместимое хранилище (Timeweb S3)
 
-## 1. Установка софта
+## Обновление действующей CRM
+
+Для действующего сервера сохраните резервную копию БД и файлов. Оставьте текущий `.env` вне репозитория и добавьте параметры из [.env.example](.env.example) для Doorium.
+
+- Настройте [Web Push, APNs и FCM](../docs/push-api.md). Ключи Apple и Google держите в закрытых файлах вне каталога сайта. Для нативной доставки приложения должны получить токены и зарегистрировать устройства в этом API.
+- Задайте новый `DADATA_TOKEN` для [подсказок](../docs/address-api.md). Отзовите использованный ранее на сайте токен после переключения. Без нового токена адрес по-прежнему можно ввести вручную.
+- Остановите старый бот, если он был запущен. Для PM2 выполните `pm2 delete doorium-bot`, затем `pm2 save` от пользователя, который им управлял. Для одноимённой службы systemd используйте `sudo systemctl disable --now doorium-bot`. Отзовите ненужные ключи старого бота и шлюза сообщений и уберите их из окружения. Старые данные учётных записей в БД сохраняются.
+- Убедитесь, что установлена базовая миграция комментариев `2026-08_comments_and_extras.sql`. Не импортируйте исторические заметки повторно. Для [офлайн-синхронизации](../docs/sync-api.md) и [моста](BRIDGE.md) примените следующие три файла до запуска новой версии API. Используйте владельца таблиц либо администратора БД.
+
+```bash
+cd /var/www/api
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d doorium_db < migrations/sync_versions.sql
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -1 -d doorium_db -f - < bridgeComments.sql
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -1 -d doorium_db -f - < migrations/doorium_bridge_access.sql
+```
+
+При установке на основной сервер скрипт `bash backend/deploy-primary.sh` выполняет эти три шага сам после проверок и резервного копирования. Он берёт исходники из основной ветки GitHub. Скрипт рассчитан на существующий systemd-сервис и установленные зависимости API. При откате скрипт возвращает файлы, совместимые добавления к БД сохраняются. Для полного отката БД используйте резервную копию с учётом последующих записей.
+
+Если обновляете вручную, замените весь комплект модулей сервера, SQL и package.json, удалите устаревшие bot.js и notify.js, обновите зависимости через `npm install --omit=dev` и перезапустите API. Проверьте доступ роли приложения к таблицам, создание таблиц пушей, работу очереди комментариев и `/health`. Затем обновите сайт. Для обмена комментариями обновите также PrimeDoor, включая файлы `bridgeComments.js` и `bridgeComments.sql`. Данные других CRM не копируйте в окружение Doorium.
+
+## 1. Установка софта для новой БД
 
 ```bash
 apt update && apt upgrade -y
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
 apt install -y nodejs postgresql postgresql-contrib nginx certbot python3-certbot-nginx
 npm install -g pm2
 ```
@@ -31,7 +51,11 @@ CREATE DATABASE doorium_db OWNER doorium;
 ## 3. Создание таблиц
 
 ```bash
-sudo -u postgres psql -d doorium_db -f /var/www/api/schema.sql
+# Сначала скопируйте содержимое backend в /var/www/api.
+cd /var/www/api
+for file in schema.sql migrations/2026-08_comments_and_extras.sql migrations/sync_versions.sql bridgeComments.sql migrations/doorium_bridge_access.sql; do
+  psql -X -h 127.0.0.1 -U doorium -v ON_ERROR_STOP=1 -d doorium_db -f "$file" || exit 1
+done
 ```
 
 ## 4. Генерация пароля администратора
@@ -53,10 +77,7 @@ sudo -u postgres psql -d doorium_db -c "UPDATE users SET password_hash = 'ПОЛ
 mkdir -p /var/www/api
 cd /var/www/api
 
-# Скопируйте файлы: server.js, bot.js, package.json, schema.sql
-# Из папки backend/ вашего проекта
-
-npm install
+npm install --omit=dev
 
 # Создайте .env файл
 cp .env.example .env
@@ -79,7 +100,6 @@ npx web-push generate-vapid-keys
 ```bash
 cd /var/www/api
 pm2 start server.js --name doorium-api
-pm2 start bot.js --name doorium-bot
 pm2 save
 pm2 startup
 ```
@@ -131,14 +151,12 @@ curl https://api.doorium.ru/health
 
 ## 10. Подключение фронтенда
 
-После настройки API скажите мне URL вашего сервера (например `https://api.doorium.ru`),
-и я обновлю `VITE_API_URL` на фронтенде.
+Укажите адрес API в `VITE_API_URL` при сборке сайта. По умолчанию используется `https://api.doorium.ru`.
 
 ## Полезные команды
 
 ```bash
 pm2 logs doorium-api     # Логи API
-pm2 logs doorium-bot     # Логи бота
 pm2 restart doorium-api  # Перезапуск API
 pm2 status               # Статус процессов
 ```

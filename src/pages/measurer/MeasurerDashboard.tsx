@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { statusLabels, statusColors, type RequestStatus } from "@/data/mockDashboard";
@@ -9,6 +9,8 @@ import { uploadFile } from "@/lib/api";
 import { toast } from "sonner";
 import { useIsMobile } from "@/hooks/use-mobile";
 import Pagination from "@/components/dashboard/Pagination";
+import RequestComments from "@/components/dashboard/RequestComments";
+import { useHighlightedRequest } from "@/hooks/useHighlightedRequest";
 
 const MeasurerDashboard = () => {
   const { user } = useAuth();
@@ -46,7 +48,7 @@ const MeasurerDashboard = () => {
     return existing && existing.trim() ? `${existing.trim()}\n${line}` : line;
   };
 
-  const handleSelectRequest = (r: ApiRequest) => {
+  const handleSelectRequest = useCallback((r: ApiRequest) => {
     setSelected(r);
     setMeasurementNotes("");
     setMeasurementNotes(r.notes || "");
@@ -54,7 +56,9 @@ const MeasurerDashboard = () => {
     setAgreedDate(r.agreed_date?.split("T")[0] || "");
     setDateConfirmed(!!r.agreed_date);
     setRescheduleOpen(false);
-  };
+  }, []);
+
+  const detailRef = useHighlightedRequest(selected?.id, handleSelectRequest, loading);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -94,6 +98,7 @@ const MeasurerDashboard = () => {
     } catch {}
   };
 
+  const canReport = selected && !["measurement_done", "closed", "cancelled"].includes(selected.status);
   const canComplete = dateConfirmed && measurementNotes.trim() && uploadedFiles.length > 0;
 
   const handleComplete = async () => {
@@ -177,7 +182,7 @@ const MeasurerDashboard = () => {
                   <CheckCircle2 size={16} className="text-green-600" /> Замер выполнен
                 </h2>
                 {doneRequests.map((r) => (
-                  <Card key={r.id} className="border-l-4 border-l-green-400 opacity-70">
+                  <Card key={r.id} onClick={() => handleSelectRequest(r)} className="cursor-pointer border-l-4 border-l-green-400 opacity-70">
                     <CardContent className="p-4 flex items-center justify-between">
                       <div>
                         <p className="font-mono text-xs text-muted-foreground">{r.number}</p>
@@ -205,7 +210,7 @@ const MeasurerDashboard = () => {
                 aria-label="Закрыть заявку"
               />
             )}
-            <Card className={`border-t-4 border-t-primary bg-card ${isMobile ? "fixed inset-x-2 top-[calc(env(safe-area-inset-top,0px)+8px)] bottom-[calc(env(safe-area-inset-bottom,0px)+6rem)] z-[85] overflow-y-auto shadow-2xl rounded-2xl" : ""}`}>
+            <Card ref={detailRef} className={`scroll-mt-20 border-t-4 border-t-primary bg-card ${isMobile ? "fixed inset-x-2 top-[calc(env(safe-area-inset-top,0px)+8px)] bottom-[calc(env(safe-area-inset-bottom,0px)+6rem)] z-[85] overflow-y-auto shadow-2xl rounded-2xl" : ""}`}>
               <CardContent className="p-6 space-y-5">
               <div className="flex items-start justify-between">
                 <div>
@@ -251,8 +256,14 @@ const MeasurerDashboard = () => {
                 </div>
               )}
 
+              <section className="space-y-2">
+                <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Комментарии</h3>
+                <RequestComments requestId={selected.id} currentUserId={user?.id} currentUserRole="measurer"
+                  defaultStage="measurement" readOnly={selected.status === "cancelled"} />
+              </section>
+
               {/* Quick status actions — always available before completion */}
-              {!["measurement_done", "closed", "cancelled", "client_refused"].includes(selected.status) && (
+              {canReport && selected.status !== "client_refused" && (
                 <div className="flex flex-wrap gap-2">
                   <button
                     onClick={async () => {
@@ -285,7 +296,7 @@ const MeasurerDashboard = () => {
                 </div>
               )}
 
-              {!dateConfirmed && (
+              {canReport && !dateConfirmed && (
                 <div className="border border-amber-300 bg-amber-50 rounded-lg p-4 space-y-3">
                   <div className="flex items-start gap-2">
                     <AlertCircle size={16} className="text-amber-600 mt-0.5 shrink-0" />
@@ -306,7 +317,7 @@ const MeasurerDashboard = () => {
                 </div>
               )}
 
-              {dateConfirmed && (
+              {canReport && dateConfirmed && (
                 <>
                   <div className="flex items-center justify-between px-3 py-2 bg-primary/5 rounded-lg border border-primary/20">
                     <div className="flex items-center gap-2">

@@ -1,97 +1,63 @@
-import { useState, useRef, useEffect, useCallback } from "react";
-
-const DADATA_API_KEY = "ae4c191b51dc48a6f7bf268fba3df539ece489d4";
-const DADATA_URL = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/address";
+import { useEffect, useId, useState } from "react";
+import api from "@/lib/api";
 
 interface Suggestion {
   value: string;
-  unrestricted_value: string;
-  data: Record<string, any>;
+  address: string;
 }
 
 interface AddressInputProps {
   value: string;
   onChange: (value: string) => void;
   city?: string;
+  publicForm?: boolean;
   placeholder?: string;
   className?: string;
   error?: string;
 }
 
-const AddressInput = ({ value, onChange, city, placeholder, className, error }: AddressInputProps) => {
+const AddressInput = ({ value, onChange, city, publicForm = false, placeholder, className, error }: AddressInputProps) => {
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
-  const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout>>();
+  const [typed, setTyped] = useState<string | null>(null);
+  const listId = useId();
 
-  // Close dropdown on outside click
   useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, []);
-
-  const fetchSuggestions = useCallback(
-    async (query: string) => {
-      if (!query.trim() || !DADATA_API_KEY) {
-        setSuggestions([]);
-        return;
-      }
-
-      try {
-        const body: Record<string, any> = { query, count: 7 };
-
-        // Ограничение по городу + соответствующей области
-        if (city === "Москва") {
-          body.locations = [{ region: "Москва" }, { region: "Московская" }];
-        } else if (city === "Санкт-Петербург") {
-          body.locations = [{ region: "Санкт-Петербург" }, { region: "Ленинградская" }];
-        } else if (city) {
-          body.locations = [{ city }];
-        }
-
-        const res = await fetch(DADATA_URL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            Authorization: `Token ${DADATA_API_KEY}`,
-          },
-          body: JSON.stringify(body),
-        });
-
-        if (!res.ok) return;
-        const data = await res.json();
-        setSuggestions(data.suggestions || []);
-        setOpen(true);
-        setActiveIdx(-1);
-      } catch {
-        // silent
-      }
-    },
-    [city]
-  );
-
-  const handleChange = (val: string) => {
-    onChange(val);
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => fetchSuggestions(val), 250);
-  };
-
-  const handleSelect = (s: Suggestion) => {
-    onChange(s.value);
-    setOpen(false);
     setSuggestions([]);
+    setActiveIdx(-1);
+    const query = value.trim();
+    if (typed !== value || !city || query.length < 3 || query.length > 300) return;
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const { suggestions } = await api<{ suggestions: Suggestion[] }>(
+          publicForm ? "/api/addresses/suggest/public" : "/api/addresses/suggest",
+          { method: "POST", auth: !publicForm, body: { city, query }, signal: controller.signal }
+        );
+        if (!controller.signal.aborted && Array.isArray(suggestions)) setSuggestions(suggestions);
+      } catch {
+        // При отсутствии сети или подсказок можно продолжить ввод вручную.
+      }
+    }, 300);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [typed, value, city, publicForm]);
+
+  const handleSelect = (suggestion: Suggestion) => {
+    setTyped(null);
+    onChange(suggestion.address || suggestion.value);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (!open || suggestions.length === 0) return;
-
+    if (e.key === "Escape") {
+      setTyped(null);
+      return;
+    }
+    if (!suggestions.length) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setActiveIdx((prev) => (prev < suggestions.length - 1 ? prev + 1 : 0));
@@ -101,18 +67,25 @@ const AddressInput = ({ value, onChange, city, placeholder, className, error }: 
     } else if (e.key === "Enter" && activeIdx >= 0) {
       e.preventDefault();
       handleSelect(suggestions[activeIdx]);
-    } else if (e.key === "Escape") {
-      setOpen(false);
     }
   };
 
   return (
-    <div ref={wrapperRef} className="relative">
+    <div className="relative">
       <input
         type="text"
+        role="combobox"
+        aria-label="Адрес"
+        aria-autocomplete="list"
+        aria-controls={suggestions.length ? listId : undefined}
+        aria-expanded={suggestions.length > 0}
+        aria-activedescendant={activeIdx >= 0 ? `${listId}-${activeIdx}` : undefined}
         value={value}
-        onChange={(e) => handleChange(e.target.value)}
-        onFocus={() => { if (suggestions.length > 0) setOpen(true); }}
+        onChange={(e) => {
+          setTyped(e.target.value);
+          onChange(e.target.value);
+        }}
+        onBlur={() => setTyped(null)}
         onKeyDown={handleKeyDown}
         placeholder={placeholder}
         className={className}
@@ -120,12 +93,16 @@ const AddressInput = ({ value, onChange, city, placeholder, className, error }: 
       />
       {error && <p className="text-xs text-destructive mt-1">{error}</p>}
 
-      {open && suggestions.length > 0 && (
-        <ul className="absolute z-50 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-xl border border-border bg-popover shadow-xl text-sm">
+      {suggestions.length > 0 && (
+        <ul id={listId} role="listbox" aria-label="Варианты адреса" className="absolute z-50 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-xl border border-border bg-popover shadow-xl text-sm">
           {suggestions.map((s, i) => (
             <li
-              key={i}
-              onMouseDown={() => handleSelect(s)}
+              key={s.address}
+              id={`${listId}-${i}`}
+              role="option"
+              aria-selected={i === activeIdx}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => handleSelect(s)}
               onMouseEnter={() => setActiveIdx(i)}
               className={`px-4 py-2.5 cursor-pointer transition-colors ${
                 i === activeIdx

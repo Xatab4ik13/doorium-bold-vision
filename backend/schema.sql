@@ -13,7 +13,6 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT,
   pin TEXT,
   password_hash TEXT,
-  telegram_id TEXT,
   notes TEXT,
   active BOOLEAN DEFAULT true,
   created_at TIMESTAMPTZ DEFAULT NOW()

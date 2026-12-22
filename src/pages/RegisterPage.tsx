@@ -3,7 +3,7 @@ import { motion } from "framer-motion";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import logo from "@/assets/doorium-logo-new.png";
-import { Loader2, User, Phone as PhoneIcon, Lock, Send as SendIcon, HelpCircle } from "lucide-react";
+import { Loader2, User, Phone as PhoneIcon, Lock, HelpCircle } from "lucide-react";
 import api from "@/lib/api";
 import { formatPhone } from "@/lib/formatPhone";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
@@ -19,7 +19,6 @@ const RegisterPage = () => {
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [pin, setPin] = useState("");
-  const [telegramId, setTelegramId] = useState("");
   const [role, setRole] = useState("measurer");
   const [captchaAnswer, setCaptchaAnswer] = useState("");
   const [loading, setLoading] = useState(false);
@@ -55,7 +54,6 @@ const RegisterPage = () => {
           phone: phone.trim(),
           pin,
           role,
-          telegram_id: telegramId.trim() || undefined,
         },
       });
       toast.success("Заявка на регистрацию отправлена! Ожидайте подтверждения администратора.");
@@ -138,34 +136,6 @@ const RegisterPage = () => {
                 </InputOTPGroup>
               </InputOTP>
             </div>
-          </div>
-
-          {/* Telegram ID */}
-          <div className="pt-6">
-            <div className="flex items-center gap-2 mb-2">
-              <SendIcon size={14} style={{ color: "hsl(34 24% 48% / 0.5)" }} />
-              <p className="text-xs" style={{ color: "hsl(50 14% 8% / 0.5)" }}>
-                Telegram ID <span className="text-[10px] text-muted-foreground">(необязательно)</span>
-              </p>
-            </div>
-            <input
-              type="text"
-              placeholder="123456789"
-              value={telegramId}
-              onChange={(e) => setTelegramId(e.target.value.replace(/\D/g, ""))}
-              className={inputClass}
-              maxLength={20}
-              style={{ color: "hsl(50 14% 8%)" }}
-            />
-            <a
-              href="https://t.me/doorium_bot"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1.5 text-[11px] mt-2 hover:opacity-80 transition-opacity"
-              style={{ color: "hsl(50 14% 8% / 0.4)" }}
-            >
-              <HelpCircle size={12} /> Не знаете свой ID? Узнайте через нашего бота @doorium_bot
-            </a>
           </div>
 
           {/* Role */}

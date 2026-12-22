@@ -33,7 +33,13 @@ self.addEventListener("notificationclick", (event) => {
 
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
-      // Focus existing window if available
+      // Не перезагружаем вкладку с несохранённым отчётом или сметой.
+      const target = new URL(url, self.location.origin);
+      if (target.origin !== self.location.origin) return;
+      if (target.searchParams.has("highlight") || target.searchParams.has("open")) {
+        const existing = clientList.find(client => client.url === target.href);
+        return existing ? existing.focus() : self.clients.openWindow(target.href);
+      }
       for (const client of clientList) {
         if (client.url.includes(self.location.origin) && "focus" in client) {
           client.navigate(url);

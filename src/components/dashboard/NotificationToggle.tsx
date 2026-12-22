@@ -1,22 +1,24 @@
-import { Bell, BellOff, BellRing } from "lucide-react";
+import { BellOff, BellRing } from "lucide-react";
 import { usePushNotifications } from "@/hooks/usePushNotifications";
 import { toast } from "sonner";
 
 const NotificationToggle = () => {
-  const { permission, isSubscribed, isSupported, loading, subscribe, unsubscribe } = usePushNotifications();
+  const { isSubscribed, isSupported, loading, subscribe, unsubscribe } = usePushNotifications();
 
   if (!isSupported) return null;
 
   const handleToggle = async () => {
     if (isSubscribed) {
-      await unsubscribe();
-      toast.success("Уведомления отключены");
+      if (await unsubscribe()) toast.success("Уведомления отключены");
+      else toast.error("Не удалось отключить уведомления");
     } else {
       const ok = await subscribe();
       if (ok) {
         toast.success("Уведомления включены!");
-      } else if (permission === "denied") {
+      } else if (Notification.permission === "denied") {
         toast.error("Уведомления заблокированы в настройках браузера");
+      } else {
+        toast.error("Не удалось включить уведомления");
       }
     }
   };

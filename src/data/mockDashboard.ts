@@ -200,19 +200,18 @@ export interface UserAccount {
   id: string;
   name: string;
   role: UserRole;
-  telegramId?: string;
   active: boolean;
   createdAt: string;
 }
 
 export const mockUsers: UserAccount[] = [
   { id: "U-001", name: "Корженевский М.А.", role: "admin", active: true, createdAt: "2024-01-15" },
-  { id: "U-002", name: "Смирнова Е.П.", role: "manager", telegramId: "123456789", active: true, createdAt: "2024-03-10" },
-  { id: "U-003", name: "Сидоров К.В.", role: "measurer", telegramId: "234567890", active: true, createdAt: "2024-05-20" },
-  { id: "U-004", name: "Морозов А.И.", role: "measurer", telegramId: "345678901", active: true, createdAt: "2024-06-01" },
-  { id: "U-005", name: "Бригада №1", role: "installer", telegramId: "456789012", active: true, createdAt: "2024-02-01" },
-  { id: "U-006", name: "Бригада №2", role: "installer", telegramId: "567890123", active: true, createdAt: "2024-02-15" },
-  { id: "U-007", name: "Бригада №3", role: "installer", telegramId: "678901234", active: true, createdAt: "2024-04-10" },
-  { id: "U-008", name: "ООО РемонтПро", role: "partner", telegramId: "789012345", active: true, createdAt: "2025-01-10" },
-  { id: "U-009", name: "ИП Строев", role: "partner", telegramId: "890123456", active: false, createdAt: "2025-06-15" },
+  { id: "U-002", name: "Смирнова Е.П.", role: "manager", active: true, createdAt: "2024-03-10" },
+  { id: "U-003", name: "Сидоров К.В.", role: "measurer", active: true, createdAt: "2024-05-20" },
+  { id: "U-004", name: "Морозов А.И.", role: "measurer", active: true, createdAt: "2024-06-01" },
+  { id: "U-005", name: "Бригада №1", role: "installer", active: true, createdAt: "2024-02-01" },
+  { id: "U-006", name: "Бригада №2", role: "installer", active: true, createdAt: "2024-02-15" },
+  { id: "U-007", name: "Бригада №3", role: "installer", active: true, createdAt: "2024-04-10" },
+  { id: "U-008", name: "ООО РемонтПро", role: "partner", active: true, createdAt: "2025-01-10" },
+  { id: "U-009", name: "ИП Строев", role: "partner", active: false, createdAt: "2025-06-15" },
 ];

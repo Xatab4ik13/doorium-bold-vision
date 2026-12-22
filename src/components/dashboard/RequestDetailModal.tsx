@@ -1,3 +1,4 @@
+import AddressInput from "@/components/AddressInput";
 import RequestComments from "./RequestComments";
 import { useAuth } from "@/contexts/AuthContext";
 import { useState, useRef, useMemo } from "react";
@@ -72,7 +73,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
   const [closedAt, setClosedAt] = useState<string>(((request as any).closed_at || "").split("T")[0] || "");
   const [saving, setSaving] = useState(false);
   const [activeTab, setActiveTab] = useState<"details" | "files">("details");
-  const [fileStage, setFileStage] = useState<"all" | "measurement" | "installation">("all");
+  const [fileStage, setFileStage] = useState<"all" | "measurement" | "installation" | "partner">("all");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [sendingToInstall, setSendingToInstall] = useState(false);
@@ -120,22 +121,29 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
 
   const photos = request.photos || [];
   const hasFiles = photos.length > 0;
-  const photoStage = (f: { stage?: string }) => (f.stage === "measurement" || f.stage === "installation" ? f.stage : stageForType(request.type));
+  const photoStage = (f: { stage?: string }) =>
+    f.stage === "measurement" || f.stage === "installation" || f.stage === "partner"
+      ? f.stage : stageForType(request.type);
+  const uploadStage = viewerRole === "partner" ? "partner"
+    : fileStage === "all" ? stageForType(request.type) : fileStage;
   const visiblePhotos = fileStage === "all" ? photos : photos.filter((f) => photoStage(f) === fileStage);
   const stageCounts = {
     measurement: photos.filter((f) => photoStage(f) === "measurement").length,
     installation: photos.filter((f) => photoStage(f) === "installation").length,
+    partner: photos.filter((f) => photoStage(f) === "partner").length,
   };
-  const stageFilterBar = (
-    <div className="flex gap-2">
+  const stageFilterBar = (hasFiles || (canEdit && onSave)) && (
+    <div className="flex flex-wrap gap-2">
       {([
         { key: "all", label: `Все (${photos.length})` },
         { key: "measurement", label: `Замер (${stageCounts.measurement})` },
         { key: "installation", label: `Монтаж (${stageCounts.installation})` },
+        { key: "partner", label: `Партнёр (${stageCounts.partner})` },
       ] as const).map((t) => (
         <button
           key={t.key}
           onClick={() => setFileStage(t.key)}
+          aria-pressed={fileStage === t.key}
           className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-all ${
             fileStage === t.key ? "bg-primary text-primary-foreground shadow-sm" : "bg-accent text-muted-foreground hover:text-foreground"
           }`}
@@ -450,7 +458,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
               {/* Editable client data — when pencil is active */}
               {((canEdit || canPartnerEdit) && isEditing) ? (
                 <div className="space-y-3">
-                  <div className="rounded-2xl bg-accent/30 overflow-hidden divide-y divide-border/30">
+                  <div className="rounded-2xl bg-accent/30 divide-y divide-border/30">
                     <div className="px-4 py-3">
                       <p className="text-[10px] text-muted-foreground uppercase tracking-wider mb-1">Клиент</p>
                       <input type="text" value={clientName} onChange={(e) => setClientName(e.target.value)} className={inputClass} />
@@ -469,7 +477,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                     </div>
                     <div className="px-4 py-3">
                       <p className="text-[10px] text-muted-foreground uppercase tracking-wider mb-1">Адрес</p>
-                      <input type="text" value={clientAddress} onChange={(e) => setClientAddress(e.target.value)} className={inputClass} />
+                      <AddressInput value={clientAddress} onChange={setClientAddress} city={city} className={inputClass} />
                     </div>
                     <div className="px-4 py-3">
                       <p className="text-[10px] text-muted-foreground uppercase tracking-wider mb-1">Доп. контакт</p>
@@ -773,15 +781,17 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                       try {
                         const uploaded: typeof photos = [];
                         for (const f of selectedFiles) {
-                          try { const result = await uploadFile(f, "requests"); uploaded.push({ url: result.url, type: f.type.startsWith("image/") ? "image" : "document", stage: stageForType(request.type), uploaded_at: new Date().toISOString() }); }
+                          try { const result = await uploadFile(f, "requests"); uploaded.push({ url: result.url, type: f.type.startsWith("image/") ? "image" : "document", stage: uploadStage, uploaded_at: new Date().toISOString() }); }
                           catch { toast.error(`Не удалось: ${f.name}`); }
                         }
                         if (uploaded.length > 0) {
                           const updatedPhotos = [...photos, ...uploaded];
-                          await onSave(request.id, { photos: updatedPhotos as any });
-                          request.photos = updatedPhotos;
+                          await onSave(request.id, { photos: updatedPhotos });
+                          if (fileStage !== "all") setFileStage(uploadStage);
                           toast.success(`Загружено: ${uploaded.length}`);
                         }
+                      } catch {
+                        toast.error("Не удалось сохранить файлы в заявке");
                       } finally { setUploadingFile(false); e.target.value = ""; }
                     }} />
                   <button onClick={() => fileInputRef.current?.click()} disabled={uploadingFile}
@@ -791,7 +801,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                   </button>
                 </div>
               )}
-              {hasFiles && stageFilterBar}
+              {stageFilterBar}
               {visiblePhotos.length === 0 ? (
                 <div className="text-center py-12 text-muted-foreground"><Image size={40} className="mx-auto mb-3 opacity-30" /><p className="text-sm">Нет файлов</p></div>
               ) : (
@@ -987,7 +997,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                     </div>
                     <div className="sm:col-span-2">
                       <label className="text-[10px] font-medium text-muted-foreground mb-1 block uppercase tracking-wider">Адрес</label>
-                      <input type="text" value={clientAddress} onChange={(e) => setClientAddress(e.target.value)} className={inputClass} />
+                      <AddressInput value={clientAddress} onChange={setClientAddress} city={city} className={inputClass} />
                     </div>
                     <div>
                       <label className="text-[10px] font-medium text-muted-foreground mb-1 block uppercase tracking-wider">Город</label>
@@ -1497,7 +1507,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                             uploaded.push({
                               url: result.url,
                               type: f.type.startsWith("image/") ? "image" : "document",
-                              stage: "general",
+                              stage: uploadStage,
                               uploaded_at: new Date().toISOString(),
                             });
                             successCount++;
@@ -1507,9 +1517,8 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                         }
                         if (uploaded.length > 0) {
                           const updatedPhotos = [...photos, ...uploaded];
-                          await onSave(request.id, { photos: updatedPhotos as any });
-                          // Re-read updated photos into local state to prevent modal from closing
-                          request.photos = updatedPhotos;
+                          await onSave(request.id, { photos: updatedPhotos });
+                          if (fileStage !== "all") setFileStage(uploadStage);
                           toast.success(`Загружено: ${successCount} из ${selectedFiles.length}`);
                         }
                       } catch (err: any) {
@@ -1531,7 +1540,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                 </div>
               )}
 
-              {hasFiles && stageFilterBar}
+              {stageFilterBar}
 
               {visiblePhotos.length === 0 && !uploadingFile ? (
                 <div className="text-center py-12 text-muted-foreground">
@@ -1560,7 +1569,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                               {fmtDate(file.uploaded_at)}
                             </p>
                           </a>
-                          {(viewerRole === "admin" || canPartnerEdit) && onSave && (
+                          {canEdit && onSave && (
                             <button
                               onClick={async (e) => {
                                 e.stopPropagation();
@@ -1606,7 +1615,7 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
                           </div>
                           <Download size={16} className="text-muted-foreground shrink-0" />
                         </a>
-                        {(viewerRole === "admin" || canPartnerEdit) && onSave && (
+                        {canEdit && onSave && (
                           <button
                             onClick={async (e) => {
                               e.stopPropagation();

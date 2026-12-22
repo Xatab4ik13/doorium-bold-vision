@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { X, Save, Loader2, Phone, Mail, StickyNote, Send, Lock, Eye, EyeOff, Power } from "lucide-react";
+import { toast } from "sonner";
+import api from "@/lib/api";
+import { X, Save, Loader2, Phone, Mail, StickyNote, Bell, Lock, Eye, EyeOff, Power } from "lucide-react";
 import { roleLabels, type UserRole } from "@/data/mockDashboard";
 import { motion, AnimatePresence } from "framer-motion";
 
@@ -7,7 +9,6 @@ interface UserAccount {
   id: string;
   name: string;
   role: UserRole;
-  telegram_id?: string;
   phone?: string;
   email?: string;
   notes?: string;
@@ -37,12 +38,31 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
   const [phone, setPhone] = useState(user.phone || "");
   const [email, setEmail] = useState(user.email || "");
   const [notes, setNotes] = useState(user.notes || "");
-  const [telegramId, setTelegramId] = useState(user.telegram_id || "");
   const [pin, setPin] = useState(user.pin || "");
   const [role, setRole] = useState<UserRole>(user.role);
   const [active, setActive] = useState(user.active);
   const [showPin, setShowPin] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+
+  const sendTestPush = async () => {
+    setTesting(true);
+    try {
+      const { sent, results } = await api<{ sent: number; results: { status: string }[] }>("/api/admin/push-test", {
+        method: "POST",
+        auth: true,
+        body: { user_id: user.id },
+      });
+      if (sent > 0) toast.success("Тестовое уведомление отправлено");
+      else if (!results.length) toast.error("Аккаунт отключён");
+      else if (results.every((result) => result.status === "no_devices")) toast.error("У пользователя нет устройств с включёнными уведомлениями");
+      else toast.error("Не удалось отправить уведомление. Проверьте журнал сервера.");
+    } catch {
+      toast.error("Не удалось отправить тестовое уведомление");
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const inputClass = "w-full px-4 py-2.5 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 hover:border-primary/40 transition-all";
 
@@ -54,7 +74,6 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
         phone: phone || undefined,
         email: email || undefined,
         notes: notes || undefined,
-        telegram_id: telegramId || undefined,
         pin: pin || undefined,
         role,
         active,
@@ -151,18 +170,15 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
               </div>
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1.5">
-                <Send size={12} /> Telegram ID <span className="text-[10px] text-muted-foreground">(для уведомлений)</span>
-              </label>
-              <input
-                type="text"
-                value={telegramId}
-                onChange={(e) => setTelegramId(e.target.value)}
-                className={inputClass}
-                placeholder="123456789"
-              />
-            </div>
+            <button
+              type="button"
+              onClick={sendTestPush}
+              disabled={testing || !user.active || !active}
+              className="w-full px-4 py-2.5 rounded-xl border border-border bg-background text-sm font-medium hover:border-primary/40 transition-all disabled:opacity-50 flex items-center justify-center gap-2"
+            >
+              {testing ? <Loader2 size={14} className="animate-spin" /> : <Bell size={14} />}
+              Отправить тестовое уведомление
+            </button>
 
             <div>
               <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1.5">

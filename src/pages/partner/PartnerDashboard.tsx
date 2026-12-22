@@ -1,3 +1,4 @@
+import { useHighlightedRequest } from "@/hooks/useHighlightedRequest";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import DashboardLayout from "@/components/dashboard/DashboardLayout";
@@ -18,6 +19,7 @@ const PartnerDashboard = () => {
   const [page, setPage] = useState(1);
   const { requests, total, loading, updateRequest, createRequest } = useRequests({ page, limit: 30, search, searchFields: "partner_history", type: filterType, sort: "role_dashboard" });
   const [selectedRequest, setSelectedRequest] = useState<ApiRequest | null>(null);
+  useHighlightedRequest(selectedRequest?.id, setSelectedRequest, loading, "open");
 
   useEffect(() => { document.title = "Мои заявки — Партнёр"; }, []);
 

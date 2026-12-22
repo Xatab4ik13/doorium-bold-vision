@@ -4,3 +4,6 @@
 - Dispatch shared request invalidation after successful mutations so mounted lists, calendars and aggregates refresh without waiting for polling.
 - Use server-side status/search filters and bounded pages for order history; keep each screen's existing status and search semantics.
 - Deploy primary updates only after hostname and PostgreSQL-primary checks, building before service interruption and preserving rollback files and .env.
+- Use only Web Push, APNs and FCM via backend/push.js. Determine recipients in requestEvents.js. Send after commit and only once per operation. Update docs/push-api.md when changing the contract.
+- Mobile writes use syncGuard.js. Check permissions and version under a row lock. Keep the mutation and idempotency response in one transaction. Update docs/sync-api.md when changing the contract.
+- Keep the DaData token on the server. Use the authenticated suggestions route for CRM and mobile, and its rate-limited public route for anonymous forms.

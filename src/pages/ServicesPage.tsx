@@ -5,6 +5,8 @@ import Footer from "@/components/Footer";
 import { toast } from "sonner";
 import { z } from "zod";
 import api from "@/lib/api";
+import AddressInput from "@/components/AddressInput";
+import { formatPhone } from "@/lib/formatPhone";
 import { priceData, measurementData, formatPrice, type PriceItem } from "@/data/priceData";
 
 type ServiceType = "interior" | "entrance";
@@ -86,11 +88,14 @@ const FadeIn = ({ children, delay = 0, className = "" }: { children: React.React
 };
 
 const contactSchema = z.object({
-  name: z.string().trim().min(1, "Введите имя"),
-  phone: z.string().trim().min(6, "Введите номер телефона"),
+  name: z.string().trim().min(1, "Введите имя").max(100),
+  phone: z.string().trim().min(6, "Введите номер телефона").max(20),
+  address: z.string().trim().min(1, "Введите адрес").max(200, "В адресе должно быть не более 200 символов"),
   service: z.enum(["interior", "entrance"]),
-  message: z.string().optional(),
+  message: z.string().trim().max(1000),
 });
+
+const emptyForm = (service: ServiceType) => ({ name: "", phone: "", address: "", message: "", service });
 
 const ServicesPage = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -99,8 +104,9 @@ const ServicesPage = () => {
     typeParam && ["interior", "entrance"].includes(typeParam) ? typeParam : "interior"
   );
   const [city, setCity] = useState<CityFilter>("moscow");
+  const cityName = cityFilters.find((c) => c.id === city)!.label;
 
-  const [form, setForm] = useState<{ name?: string; phone?: string; service: ServiceType; message?: string }>({ service: activeType });
+  const [form, setForm] = useState(() => emptyForm(activeType));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
 
@@ -114,6 +120,7 @@ const ServicesPage = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (sending) return;
     setErrors({});
     const result = contactSchema.safeParse(form);
     if (!result.success) {
@@ -124,21 +131,24 @@ const ServicesPage = () => {
     }
     setSending(true);
     try {
-      await api("/api/requests/public", {
+      const serviceName = serviceFilters.find((s) => s.id === result.data.service)!.label;
+      const saved = await api<{ id?: string; number?: string }>("/api/requests/public", {
         method: "POST",
         body: {
           client_name: result.data.name,
           client_phone: result.data.phone,
-          service_type: result.data.service,
-          notes: result.data.message || "",
-          source: "services_page",
+          client_address: result.data.address,
+          city: cityName,
+          type: "installation",
+          work_description: [serviceName, result.data.message].filter(Boolean).join("\n"),
+          source: "site",
         },
       });
+      if (!saved?.id && !saved?.number) throw new Error("Сервер не подтвердил создание заявки.");
       toast.success("Заявка отправлена! Мы свяжемся с вами в ближайшее время.");
-      setForm({ service: activeType });
-    } catch {
-      toast.success("Заявка отправлена! Мы свяжемся с вами в ближайшее время.");
-      setForm({ service: activeType });
+      setForm(emptyForm(activeType));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Ошибка отправки заявки");
     } finally {
       setSending(false);
     }
@@ -146,6 +156,25 @@ const ServicesPage = () => {
 
   const prices: PriceItem[] = priceData[activeType] || [];
   const measurement = measurementData[city];
+  const citySelector = (
+    <div className="flex flex-wrap gap-3">
+      {cityFilters.map((c) => (
+        <button
+          key={c.id}
+          type="button"
+          aria-pressed={city === c.id}
+          onClick={() => setCity(c.id)}
+          className={`py-3 px-6 font-body text-sm tracking-wide uppercase transition-all duration-300 border ${
+            city === c.id
+              ? "border-primary bg-primary/10 text-doorium-platinum"
+              : "border-border/30 text-muted-foreground hover:border-primary/50 hover:text-doorium-platinum"
+          }`}
+        >
+          {c.label}
+        </button>
+      ))}
+    </div>
+  );
 
   // Split price list into two columns for desktop
   const midpoint = Math.ceil(prices.length / 2);
@@ -166,21 +195,7 @@ const ServicesPage = () => {
         {/* City toggle */}
         <FadeIn delay={0.1} className="mt-8">
           <p className="font-body text-sm tracking-[0.15em] uppercase text-primary mb-4">Город</p>
-          <div className="flex flex-wrap gap-3">
-            {cityFilters.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => setCity(c.id)}
-                className={`py-3 px-6 font-body text-sm tracking-wide uppercase transition-all duration-300 border ${
-                  city === c.id
-                    ? "border-primary bg-primary/10 text-doorium-platinum"
-                    : "border-border/30 text-muted-foreground hover:border-primary/50 hover:text-doorium-platinum"
-                }`}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
+          {citySelector}
         </FadeIn>
 
         {/* Service toggle */}
@@ -328,7 +343,11 @@ const ServicesPage = () => {
           <div className="max-w-2xl mx-auto">
             <p className="font-body text-sm tracking-[0.3em] uppercase text-primary mb-3">Связаться</p>
             <h2 className="font-display text-4xl md:text-5xl font-light text-doorium-platinum leading-[0.95] mb-12 tracking-wide">ОСТАВИТЬ ЗАЯВКУ</h2>
-            <form onSubmit={handleSubmit} className="space-y-6">
+            <form aria-label="Оставить заявку" onSubmit={handleSubmit} className="space-y-6">
+              <div>
+                <p className="font-body text-sm tracking-[0.15em] uppercase text-primary mb-4">Город</p>
+                {citySelector}
+              </div>
               <div>
                 <label className="block font-body text-sm tracking-[0.15em] uppercase text-primary mb-4">Тип услуги</label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -343,19 +362,32 @@ const ServicesPage = () => {
               </div>
               <div>
                 <label className="block font-body text-sm tracking-[0.15em] uppercase text-primary mb-2">Имя</label>
-                <input type="text" value={form.name || ""} onChange={(e) => setForm({ ...form, name: e.target.value })}
+                <input type="text" maxLength={100} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
                   className="w-full bg-transparent border-b border-border/30 py-3 text-doorium-platinum font-body text-sm focus:outline-none focus:border-primary transition-colors duration-300 placeholder:text-muted-foreground" placeholder="Ваше имя" />
                 {errors.name && <p className="text-destructive text-xs mt-2 font-body">{errors.name}</p>}
               </div>
               <div>
                 <label className="block font-body text-sm tracking-[0.15em] uppercase text-primary mb-2">Телефон</label>
-                <input type="tel" value={form.phone || ""} onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                <input type="tel" maxLength={20} value={form.phone} onChange={(e) => setForm({ ...form, phone: formatPhone(e.target.value) })}
                   className="w-full bg-transparent border-b border-border/30 py-3 text-doorium-platinum font-body text-sm focus:outline-none focus:border-primary transition-colors duration-300 placeholder:text-muted-foreground" placeholder="+7 (___) ___-__-__" />
                 {errors.phone && <p className="text-destructive text-xs mt-2 font-body">{errors.phone}</p>}
               </div>
               <div>
+                <p className="block font-body text-sm tracking-[0.15em] uppercase text-primary mb-2">Адрес</p>
+                <AddressInput
+                  publicForm
+                  key={city}
+                  city={cityName}
+                  value={form.address}
+                  onChange={(address) => setForm((f) => ({ ...f, address }))}
+                  placeholder="Улица, дом, квартира"
+                  className="w-full bg-transparent border-b border-border/30 py-3 text-doorium-platinum font-body text-sm focus:outline-none focus:border-primary transition-colors duration-300 placeholder:text-muted-foreground"
+                  error={errors.address}
+                />
+              </div>
+              <div>
                 <label className="block font-body text-sm tracking-[0.15em] uppercase text-primary mb-2">Сообщение <span className="text-muted-foreground">(необязательно)</span></label>
-                <textarea value={form.message || ""} onChange={(e) => setForm({ ...form, message: e.target.value })} rows={3}
+                <textarea maxLength={1000} value={form.message} onChange={(e) => setForm({ ...form, message: e.target.value })} rows={3}
                   className="w-full bg-transparent border-b border-border/30 py-3 text-doorium-platinum font-body text-sm focus:outline-none focus:border-primary transition-colors duration-300 placeholder:text-muted-foreground resize-none" placeholder="Дополнительная информация" />
               </div>
               <button type="submit" disabled={sending}

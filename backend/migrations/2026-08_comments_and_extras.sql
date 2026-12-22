@@ -40,6 +40,7 @@ WHERE r.notes IS NOT NULL AND btrim(r.notes) <> ''
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS entrance_panels INTEGER;
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS baseboard_meters NUMERIC(10,2);
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS portals INTEGER;
+ALTER TABLE requests ADD COLUMN IF NOT EXISTS pencil_cases INTEGER;
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS parent_request_id UUID REFERENCES requests(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_requests_parent ON requests(parent_request_id);
 
@@ -79,7 +80,8 @@ END $$;
 DO $$
 DECLARE app_user TEXT;
 BEGIN
-  FOR app_user IN SELECT rolname FROM pg_roles WHERE rolcanlogin AND rolname NOT IN ('postgres') LOOP
+  FOR app_user IN SELECT rolname FROM pg_roles WHERE rolname = 'doorium'
+    OR oid = (SELECT relowner FROM pg_class WHERE oid = 'public.requests'::regclass) LOOP
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.request_comments TO %I', app_user);
   END LOOP;
 END $$;

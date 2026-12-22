@@ -54,6 +54,7 @@ test('calendar query uses agreed_date range and a bounded result', async () => {
   const queries = [];
   const context = vm.createContext({
     console: { error() {} },
+    ...require('./requestAccess'),
     app: { get(path, ...handlers) { this.handler = handlers.at(-1); } },
     auth() {},
     hasClosedAtColumn: true,
@@ -89,6 +90,7 @@ test('overdue filter keeps only installations and reclamations older than five c
   const queries = [];
   const context = vm.createContext({
     console: { error() {} },
+    ...require('./requestAccess'),
     app: { get(path, ...handlers) { this.handler = handlers.at(-1); } },
     auth() {},
     hasClosedAtColumn: true,
@@ -131,6 +133,7 @@ test('dashboard stats return concrete aggregates and reject partners', async () 
   const stats = { total: 3036, newCount: 12, pendingCount: 4, inProgress: 30, completed: 2500, reclamations: 8 };
   const context = vm.createContext({
     console: { error() {} },
+    ...require('./requestAccess'),
     app: { get(path, ...handlers) { this.handler = handlers.at(-1); } },
     auth() {},
     hasClosedAtColumn: true,
@@ -172,6 +175,7 @@ async function runListQuery(query, user = { role: 'admin', id: 'admin-id' }) {
   const queries = [];
   const context = vm.createContext({
     console: { error() {} },
+    ...require('./requestAccess'),
     app: { get(path, ...handlers) { this.handler = handlers.at(-1); } },
     auth() {}, hasClosedAtColumn: true,
     pool: { query: async (sql, params) => {

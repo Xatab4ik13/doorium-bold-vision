@@ -52,7 +52,6 @@ export interface ApiUser {
   id: string;
   name: string;
   role: string;
-  telegram_id?: string;
   phone?: string;
   active: boolean;
 }

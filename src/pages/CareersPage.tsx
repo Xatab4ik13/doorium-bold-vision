@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import Header from "@/components/Header";
 import Footer from "@/components/Footer";
-import { DoorOpen, Wrench, Ruler, CheckCircle2, Send } from "lucide-react";
+import { DoorOpen, Wrench, Ruler, CheckCircle2 } from "lucide-react";
 
 const vacancies = [
   {
@@ -124,14 +124,6 @@ const CareersPage = () => {
             >
               Связаться с нами
             </Link>
-            <a
-              href="https://t.me/Doorium_service"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 px-8 py-4 border border-primary/30 text-doorium-platinum font-body text-sm font-medium tracking-[0.12em] uppercase hover:border-primary/60 transition-colors rounded-sm"
-            >
-              <Send size={14} /> Telegram
-            </a>
           </div>
         </div>
       </section>

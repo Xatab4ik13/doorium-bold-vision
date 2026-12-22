@@ -4,7 +4,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "bot": "node bot.js"
+    "test": "node --test *.test.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.988.0",
@@ -15,7 +15,6 @@
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.0.2",
-    "node-telegram-bot-api": "^0.67.0",
     "pg": "^8.18.0",
     "web-push": "^3.6.7"
   }
