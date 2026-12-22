@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { X, Phone, Lock, StickyNote, Mail } from "lucide-react";
+import { X, Phone, StickyNote, Mail } from "lucide-react";
 import { formatPhone } from "@/lib/formatPhone";
 import { type UserRole, roleLabels } from "@/data/mockDashboard";
-import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
+import { isValidPassword } from "@/lib/password";
+import AccountPasswordField from "./AccountPasswordField";
 
 interface CreateAccountModalProps {
   onClose: () => void;
@@ -14,14 +15,14 @@ const roles: UserRole[] = ["manager", "measurer", "installer", "partner"];
 const CreateAccountModal = ({ onClose, onSave }: CreateAccountModalProps) => {
   const [name, setName] = useState("");
   const [role, setRole] = useState<UserRole>("measurer");
-  const [phone, setPhone] = useState("+7 ");
+  const [phone, setPhone] = useState("");
   const [pin, setPin] = useState("");
   const [email, setEmail] = useState("");
   const [notes, setNotes] = useState("");
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (pin.length !== 4) return;
+    if (!isValidPassword(pin)) return;
     onSave({ name, role, phone, pin, email: email || undefined, notes: notes || undefined });
   };
 
@@ -51,21 +52,7 @@ const CreateAccountModal = ({ onClose, onSave }: CreateAccountModalProps) => {
             <input type="tel" required value={phone} onChange={(e) => setPhone(formatPhone(e.target.value))} className={inputClass} placeholder="+7 999 999 99 99" />
           </div>
 
-          <div>
-            <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1">
-              <Lock size={14} /> ПИН-код (4 цифры) <span className="text-destructive">*</span>
-            </label>
-            <div className="flex justify-center pt-1">
-              <InputOTP maxLength={4} value={pin} onChange={setPin}>
-                <InputOTPGroup>
-                  <InputOTPSlot index={0} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                  <InputOTPSlot index={1} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                  <InputOTPSlot index={2} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                  <InputOTPSlot index={3} className="w-12 h-12 text-lg font-bold rounded-xl border" />
-                </InputOTPGroup>
-              </InputOTP>
-            </div>
-          </div>
+          <AccountPasswordField required value={pin} onChange={setPin} />
 
           <div>
             <label className="text-xs font-medium text-muted-foreground mb-1.5 block">Роль</label>
@@ -103,7 +90,7 @@ const CreateAccountModal = ({ onClose, onSave }: CreateAccountModalProps) => {
             <button type="button" onClick={onClose} className="px-4 py-2 rounded-lg text-sm font-medium bg-accent text-foreground hover:bg-accent/80 transition-colors">
               Отмена
             </button>
-            <button type="submit" disabled={pin.length !== 4} className="px-4 py-2 rounded-lg text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50">
+            <button type="submit" disabled={!isValidPassword(pin)} className="px-4 py-2 rounded-lg text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50">
               Создать
             </button>
           </div>

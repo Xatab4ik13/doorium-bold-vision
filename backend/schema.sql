@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL CHECK (role IN ('admin', 'manager', 'measurer', 'installer', 'partner')),
   phone TEXT UNIQUE,
   email TEXT,
-  pin TEXT,
+  pin TEXT, -- bcrypt для новых паролей, старый PIN действует до его замены
   password_hash TEXT,
   notes TEXT,
   active BOOLEAN DEFAULT true,

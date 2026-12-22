@@ -6,12 +6,19 @@ import { toast } from "sonner";
 import logo from "@/assets/doorium-logo-new.png";
 import { Shield, Lock, Loader2, Phone, ArrowLeft, Download } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
-import api from "@/lib/api";
+import api, { ApiError } from "@/lib/api";
 import { getRoleDashboardRoute } from "@/lib/roleRoutes";
-import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
+import LoginPasswordInput from "@/components/LoginPasswordInput";
+import { PASSWORD_LENGTH } from "@/lib/password";
 import { formatPhone } from "@/lib/formatPhone";
 import { usePwaInstall } from "@/hooks/usePwaInstall";
 import { isCrmDomain } from "@/hooks/useCrmDomain";
+
+type LoginResponse = {
+  token: string;
+  device_token?: string;
+  user: NonNullable<ReturnType<typeof useAuth>["user"]>;
+};
 
 type LoginMode = "pin" | "admin";
 type PinStep = "phone" | "code";
@@ -43,6 +50,7 @@ const LoginPage = () => {
 
   // Try auto-login with device token on mount
   useEffect(() => {
+    if (isAuthenticated) return;
     const justLoggedOut = sessionStorage.getItem("just_logged_out");
     if (justLoggedOut) {
       sessionStorage.removeItem("just_logged_out");
@@ -52,23 +60,36 @@ const LoginPage = () => {
     const savedPhone = localStorage.getItem("crm_device_phone");
     if (deviceToken && savedPhone) {
       setAutoLogging(true);
-      api("/api/auth/pin", {
+      const controller = new AbortController();
+      api<LoginResponse>("/api/auth/pin", {
         method: "POST",
         body: { phone: savedPhone, device_token: deviceToken },
+        signal: controller.signal,
       })
-        .then((data: any) => {
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          if (deviceToken !== localStorage.getItem("crm_device_token")) {
+            setAutoLogging(false);
+            return;
+          }
           if (data.device_token) localStorage.setItem("crm_device_token", data.device_token);
           login(data.token, data.user);
           toast.success(`С возвращением, ${data.user.name}!`);
           navigate(getRoleDashboardRoute(data.user.role), { replace: true });
         })
-        .catch(() => {
-          localStorage.removeItem("crm_device_token");
-          localStorage.removeItem("crm_device_phone");
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return;
+          // Оставляем запомненный вход при сетевой ошибке или временной недоступности API.
+          if (error instanceof ApiError && [400, 401, 403].includes(error.status)
+              && deviceToken === localStorage.getItem("crm_device_token")) {
+            localStorage.removeItem("crm_device_token");
+            localStorage.removeItem("crm_device_phone");
+          }
           setAutoLogging(false);
         });
+      return () => controller.abort();
     }
-  }, []);
+  }, [isAuthenticated, login, navigate]);
 
   const handlePhoneSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,10 +99,10 @@ const LoginPage = () => {
   };
 
   const handlePinComplete = useCallback(async (value: string) => {
-    if (value.length !== 4) return;
+    if (loading || (value.length !== PASSWORD_LENGTH && value.length !== 4)) return;
     setLoading(true);
     try {
-      const data = await api("/api/auth/pin", {
+      const data = await api<LoginResponse>("/api/auth/pin", {
         method: "POST",
         body: { phone, pin: value },
       });
@@ -92,27 +113,29 @@ const LoginPage = () => {
       login(data.token, data.user);
       toast.success(`Добро пожаловать, ${data.user.name}!`);
       navigate(getRoleDashboardRoute(data.user.role), { replace: true });
-    } catch (err: any) {
-      toast.error(err.message || "Ошибка авторизации");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Ошибка авторизации");
       setPin("");
     } finally {
       setLoading(false);
     }
-  }, [phone, login, navigate]);
+  }, [loading, phone, login, navigate]);
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     try {
-      const data = await api("/api/auth/admin", {
+      const data = await api<LoginResponse>("/api/auth/admin", {
         method: "POST",
         body: { email, password },
       });
+      localStorage.removeItem("crm_device_token");
+      localStorage.removeItem("crm_device_phone");
       login(data.token, data.user);
       toast.success(`Добро пожаловать, ${data.user.name}!`);
       navigate(getRoleDashboardRoute(data.user.role), { replace: true });
-    } catch (err: any) {
-      toast.error(err.message || "Ошибка авторизации");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Ошибка авторизации");
     } finally {
       setLoading(false);
     }
@@ -152,6 +175,7 @@ const LoginPage = () => {
         {/* Mode tabs */}
         <div className="flex gap-3 mb-8">
           <button
+            disabled={loading}
             onClick={() => { setMode("pin"); setStep("phone"); setPin(""); }}
             className={`flex-1 py-3.5 rounded-lg text-sm font-semibold transition-all flex items-center justify-center gap-2 ${
               mode === "pin"
@@ -163,6 +187,7 @@ const LoginPage = () => {
             <Phone size={16} /> По телефону
           </button>
           <button
+            disabled={loading}
             onClick={() => { setMode("admin"); setStep("phone"); }}
             className={`flex-1 py-3.5 rounded-lg text-sm font-semibold transition-all flex items-center justify-center gap-2 ${
               mode === "admin"
@@ -224,8 +249,9 @@ const LoginPage = () => {
                 </div>
               </motion.form>
             ) : (
-              <motion.div
+              <motion.form
                 key="code-step"
+                onSubmit={(e) => { e.preventDefault(); void handlePinComplete(pin); }}
                 initial={{ opacity: 0, x: 20 }}
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: 20 }}
@@ -233,6 +259,8 @@ const LoginPage = () => {
                 className="space-y-6"
               >
                 <button
+                  type="button"
+                  disabled={loading}
                   onClick={() => { setStep("phone"); setPin(""); }}
                   className="flex items-center gap-1.5 text-xs transition-colors"
                   style={{ color: "hsl(50 14% 8% / 0.5)" }}
@@ -245,36 +273,32 @@ const LoginPage = () => {
                     <Lock size={24} style={{ color: "hsl(34 24% 48%)" }} />
                   </div>
                   <p className="text-sm" style={{ color: "hsl(50 14% 8% / 0.5)" }}>
-                    Введите ПИН-код для <span className="font-medium" style={{ color: "hsl(50 14% 8%)" }}>{phone}</span>
+                    Введите пароль для <span className="font-medium" style={{ color: "hsl(50 14% 8%)" }}>{phone}</span>
                   </p>
                 </div>
 
                 <div className="flex justify-center">
-                  <InputOTP
-                    maxLength={4}
+                  <LoginPasswordInput
                     value={pin}
                     onChange={(value) => {
                       setPin(value);
-                      if (value.length === 4) handlePinComplete(value);
+                      if (value.length === PASSWORD_LENGTH) void handlePinComplete(value);
                     }}
-                    autoFocus
                     disabled={loading}
-                  >
-                    <InputOTPGroup>
-                      <InputOTPSlot index={0} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                      <InputOTPSlot index={1} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                      <InputOTPSlot index={2} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                      <InputOTPSlot index={3} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                    </InputOTPGroup>
-                  </InputOTP>
+                  />
                 </div>
-
-                {loading && (
-                  <div className="flex justify-center">
-                    <Loader2 size={20} className="animate-spin" style={{ color: "hsl(34 24% 48%)" }} />
-                  </div>
-                )}
-              </motion.div>
+                <button
+                  type="submit"
+                  disabled={loading || (pin.length !== 4 && pin.length !== PASSWORD_LENGTH)}
+                  className="w-full py-4 rounded-lg text-sm font-semibold uppercase tracking-[0.15em] flex items-center justify-center gap-2 disabled:opacity-50"
+                  style={{ background: "hsl(34 24% 48%)", color: "white" }}
+                >
+                  {loading ? <><Loader2 size={16} className="animate-spin" /> Вход...</> : "Войти"}
+                </button>
+                <p className="text-center text-xs text-muted-foreground">
+                  Пока новый пароль не выдали, введите старый ПИН-код из 4 цифр и нажмите «Войти».
+                </p>
+              </motion.form>
             )}
           </AnimatePresence>
         ) : (

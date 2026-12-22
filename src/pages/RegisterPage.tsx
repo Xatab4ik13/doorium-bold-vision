@@ -6,7 +6,8 @@ import logo from "@/assets/doorium-logo-new.png";
 import { Loader2, User, Phone as PhoneIcon, Lock, HelpCircle } from "lucide-react";
 import api from "@/lib/api";
 import { formatPhone } from "@/lib/formatPhone";
-import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
+import LoginPasswordInput from "@/components/LoginPasswordInput";
+import { isValidPassword, PASSWORD_LENGTH, PASSWORD_RULE } from "@/lib/password";
 import { isCrmDomain } from "@/hooks/useCrmDomain";
 
 const roles = [
@@ -37,8 +38,12 @@ const RegisterPage = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !phone.trim() || pin.length !== 4) {
+    if (!name.trim() || !phone.trim()) {
       toast.error("Заполните все обязательные поля");
+      return;
+    }
+    if (!isValidPassword(pin)) {
+      toast.error(PASSWORD_RULE);
       return;
     }
     if (parseInt(captchaAnswer) !== captcha.answer) {
@@ -58,8 +63,8 @@ const RegisterPage = () => {
       });
       toast.success("Заявка на регистрацию отправлена! Ожидайте подтверждения администратора.");
       navigate("/login");
-    } catch (err: any) {
-      toast.error(err.message || "Ошибка регистрации");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Ошибка регистрации");
     } finally {
       setLoading(false);
     }
@@ -124,18 +129,14 @@ const RegisterPage = () => {
           <div className="pt-6">
             <div className="flex items-center gap-2 mb-4">
               <Lock size={14} style={{ color: "hsl(34 24% 48% / 0.5)" }} />
-              <p className="text-xs" style={{ color: "hsl(50 14% 8% / 0.5)" }}>Придумайте 4-значный ПИН-код</p>
+              <p className="text-xs" style={{ color: "hsl(50 14% 8% / 0.5)" }}>Придумайте пароль из {PASSWORD_LENGTH} цифр</p>
             </div>
             <div className="flex justify-center">
-              <InputOTP maxLength={4} value={pin} onChange={setPin}>
-                <InputOTPGroup>
-                  <InputOTPSlot index={0} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                  <InputOTPSlot index={1} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                  <InputOTPSlot index={2} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                  <InputOTPSlot index={3} className="w-14 h-14 text-xl font-bold rounded-xl border-2" style={{ borderColor: "hsl(34 24% 48% / 0.3)", color: "hsl(50 14% 8%)" }} />
-                </InputOTPGroup>
-              </InputOTP>
+              <LoginPasswordInput registering value={pin} onChange={setPin} disabled={loading} />
             </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              Не используйте одинаковые цифры, последовательности и повторяющиеся группы из четырёх цифр.
+            </p>
           </div>
 
           {/* Role */}

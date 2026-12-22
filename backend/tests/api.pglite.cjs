@@ -12,7 +12,7 @@ const { once } = require('node:events');
 const local = createRequire(path.join(__dirname, '../server.js'));
 const read = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 
-test('HTTP: регистрация, PIN, мобильные устройства, подсказки и повтор заявки офлайн', async t => {
+async function serve(t) {
   const db = new PGlite();
   t.after(() => db.close());
   const schema = read('schema.sql');
@@ -52,21 +52,28 @@ test('HTTP: регистрация, PIN, мобильные устройства
   const server = listener(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
-  let token;
-  async function post(route, body, status = 200, custom = {}) {
+  async function request(method, route, { body, status = 200, token, headers = {} } = {}) {
     const response = await fetch('http://127.0.0.1:' + server.address().port + '/api/' + route, {
-      method: 'POST', redirect: 'error', body: JSON.stringify(body),
-      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }), ...custom },
+      method, redirect: 'error', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }), ...headers },
     });
-    const data = await response.json();
-    assert.equal(response.status, status, JSON.stringify({ route, data, errors }));
-    return { data, replay: response.headers.get('Idempotent-Replayed') };
+    // Ответы входа и выдачи паролей не должны попадать в отчёт даже при падении теста.
+    const expected = Array.isArray(status) ? status : [status];
+    assert.ok(expected.includes(response.status), `${method} ${route}: HTTP ${response.status}, ожидали ${expected}`);
+    return { data: await response.json(), replay: response.headers.get('Idempotent-Replayed') };
   }
+  return { request, db, events, errors };
+}
+
+test('HTTP: регистрация, PIN, мобильные устройства, подсказки и повтор заявки офлайн', async t => {
+  const { db, request, errors, events } = await serve(t);
+  let token;
+  const post = (route, body, status, headers) => request('POST', route, { body, status, token, headers });
   const city = 'Москва', query = 'Лесная';
   await post('addresses/suggest', { city, query }, 401);
   const pub = await post('addresses/suggest/public', { city, query });
   assert.equal(pub.data.suggestions.length, 1);
-  const login = { phone: '+70000000000', pin: '1248' };
+  const login = { phone: '+70000000000', pin: '02481357' };
   const { data: account } = await post('auth/register', { ...login, role: 'partner', name: 'Партнёр' });
   assert.equal(account.user.active, false);
   await post('auth/pin', login, 403);
@@ -89,5 +96,115 @@ test('HTTP: регистрация, PIN, мобильные устройства
   assert.deepEqual(events.map(event => event.event), ['user_registered', 'request_created']);
   await db.query('UPDATE users SET active = false WHERE id=$1', [account.user.id]);
   await post('requests', body, 401, headers);
-  assert.deepEqual(errors, []);
+  assert.equal(errors.length, 0);
+});
+
+test('HTTP: переход со старых PIN, выдача паролей администратором и отзыв входов', async t => {
+  const { db, request, errors, events } = await serve(t);
+  const post = async (route, body, token, status) => (await request('POST', route, { body, token, status })).data;
+  const login = (body, status) => post('auth/pin', body, undefined, status);
+  const assertRedacted = row => assert.ok(['pin', 'pin_hash', 'password', 'password_hash'].every(field => !(field in row)));
+  const list = async (token, status = 200) => {
+    const { data } = await request('GET', 'users', { token, status });
+    if (status === 200) data.forEach(assertRedacted);
+  };
+  const reset = (token, status) => post('users/reset-passwords', {}, token, status);
+  const admin = { phone: '+70000000001', pin: '1248' };
+  const manager = { phone: '+70000000002', pin: '6351' };
+  const emailOnly = { email: 'admin@example.invalid', password: randomUUID() };
+  const hash = await local('bcrypt').hash(emailOnly.password, 4);
+  await db.query(`INSERT INTO users (name, role, phone, pin, email, password_hash) VALUES
+    ('Администратор', 'admin', $1, $2, NULL, NULL),
+    ('Менеджер', 'manager', $3, $4, NULL, NULL),
+    ('Почта', 'admin', NULL, NULL, $5, $6)`,
+    [admin.phone, admin.pin, manager.phone, manager.pin, emailOnly.email, hash]);
+
+  const operator = await login(admin);
+  const session = await login(manager);
+  const trusted = { phone: manager.phone, device_token: session.device_token };
+  const emailSession = await post('auth/admin', emailOnly);
+  assert.ok((await login(trusted)).token);
+  await reset(undefined, 401);
+  await reset(session.token, 403);
+  await list(session.token);
+  await list(operator.token);
+
+  const pending = { name: 'Замерщик', role: 'measurer', phone: '+70000000003' };
+  await post('auth/register', { ...pending, pin: '8591' }, undefined, 400);
+  await post('auth/register', { ...pending, pin: '12345678' }, undefined, 400);
+  await post('auth/register', { ...pending, pin: '03971268' });
+  const installer = { name: 'Монтажник', role: 'installer', phone: '+70000000004' };
+  await post('users', { ...installer, pin: '3425' }, operator.token, 400);
+  const created = await post('users', { ...installer, pin: '03791648' }, operator.token);
+  assertRedacted(created);
+  const first = await login({ phone: installer.phone, pin: '03791648' });
+  const update = (pin, status) => request('PUT', 'users/' + created.id, { token: operator.token, body: { pin }, status });
+  await update('3425', 400);
+  assertRedacted((await update('04185923', 200)).data);
+  await request('GET', 'push/vapid-public-key', { token: first.token, status: 401 });
+  await login({ phone: installer.phone, pin: '04185923' });
+
+  const partner = { name: 'Партнёр', phone: '+70000000005', email: 'shop@example.invalid', store_name: 'Двери', store_address: 'Тест' };
+  await post('partner-form', partner);
+  const forms = async () => (await request('GET', 'partner-forms', { token: operator.token })).data;
+  const [{ id }] = await forms();
+  const approved = await post('partner-forms/' + id + '/approve', {}, operator.token);
+  assert.ok(typeof approved.pin === 'string' && /^\d{8}$/.test(approved.pin));
+  assert.ok(!String((await forms())[0].notes).includes(approved.pin));
+  await login({ phone: partner.phone, pin: approved.pin });
+
+  const previousEvents = events.length;
+  const issued = await reset(operator.token);
+  assert.equal(events.length, previousEvents);
+  assert.ok(issued.token);
+  const duplicate = await reset(issued.token, 429);
+  assert.ok(!duplicate.users && !duplicate.token);
+  const recipients = [admin, manager, pending, installer, partner];
+  assert.deepEqual(issued.users.map(u => u.phone).sort(), recipients.map(u => u.phone).sort());
+  const storedRows = await db.query('SELECT phone, pin FROM users WHERE phone IS NOT NULL');
+  const stored = new Map(storedRows.rows.map(row => [row.phone, row.pin]));
+  for (const u of issued.users) {
+    assert.deepEqual(Object.keys(u).sort(), ['active', 'name', 'password', 'phone', 'role']);
+    assert.ok(typeof u.password === 'string' && /^\d{8}$/.test(u.password));
+    assert.equal(u.active, u.phone !== pending.phone);
+    assert.ok(await local('bcrypt').compare(u.password, stored.get(u.phone)));
+    const result = await login({ phone: u.phone, pin: u.password }, u.active ? 200 : 403);
+    if (u.active) assert.ok(result.token && result.device_token);
+    if (u.role === 'manager') {
+      await list(result.token);
+      assert.ok((await login({ phone: u.phone, device_token: result.device_token })).token);
+    }
+  }
+  await login(manager, 403);
+  await login(trusted, [400, 401, 403]);
+  await list(session.token, 401);
+  await list(operator.token, 401);
+  await list(issued.token);
+  await list(emailSession.token);
+  assert.ok((await post('auth/admin', emailOnly)).token);
+  assert.equal(errors.length, 0);
+});
+
+test('HTTP: ошибка записи отменяет смену паролей у всей группы', async t => {
+  const { db, request } = await serve(t);
+  await db.exec(`
+    INSERT INTO users (name, role, phone, pin) VALUES
+      ('Администратор', 'admin', '+70000000001', '1248'),
+      ('Партнёр', 'partner', '+70000000002', '8974');
+    CREATE FUNCTION fail_last_write() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'simulated write failure'; END;
+    $$;
+    CREATE TRIGGER fail_partner BEFORE UPDATE ON users FOR EACH ROW
+      WHEN (OLD.role = 'partner') EXECUTE FUNCTION fail_last_write();
+  `);
+  const { data: admin } = await request('POST', 'auth/pin', { body: { phone: '+70000000001', pin: '1248' } });
+  const snapshot = async () => JSON.stringify((await db.query('SELECT id, pin FROM users ORDER BY id')).rows);
+  const before = await snapshot();
+  const failure = await request('POST', 'users/reset-passwords', { token: admin.token, body: {}, status: 500 });
+  assert.ok(!failure.data.users && !failure.data.token);
+  assert.ok((await snapshot()) === before);
+  await request('GET', 'users', { token: admin.token });
+  await db.exec('DROP TRIGGER fail_partner ON users');
+  const retry = await request('POST', 'users/reset-passwords', { token: admin.token, body: {} });
+  assert.equal(retry.data.users.length, 2);
 });

@@ -78,6 +78,11 @@ const AdminPartners = () => {
     setApproveResult(null);
   };
 
+  const closeForm = () => {
+    setSelected(null);
+    setApproveResult(null);
+  };
+
   const handleSave = async () => {
     if (!selected) return;
     setSaving(true);
@@ -88,7 +93,7 @@ const AdminPartners = () => {
         body: { status: editStatus, notes: editNotes },
       });
       toast.success("Сохранено");
-      setSelected(null);
+      closeForm();
       fetchForms();
     } catch (err: any) {
       toast.error(err.message || "Ошибка");
@@ -101,13 +106,13 @@ const AdminPartners = () => {
     if (!selected) return;
     setApproving(true);
     try {
-      const result = await api<{ success: boolean; pin: string; message: string }>(`/api/partner-forms/${selected.id}/approve`, {
+      const result = await api<{ success: boolean; pin: string }>(`/api/partner-forms/${selected.id}/approve`, {
         method: "POST",
         auth: true,
       });
       setApproveResult({ pin: result.pin, name: selected.name });
       setEditStatus("done");
-      toast.success(result.message);
+      toast.success("Аккаунт партнёра создан");
       fetchForms();
     } catch (err: any) {
       toast.error(err.message || "Ошибка создания аккаунта");
@@ -232,8 +237,8 @@ const AdminPartners = () => {
       </div>
 
       {/* Detail Modal */}
-      <Dialog open={!!selected} onOpenChange={(open) => !open && setSelected(null)}>
-        <DialogContent className="max-w-lg [&]:bg-white [&]:text-gray-900 [&]:border-gray-200 [&_*]:!text-gray-900 [&_a]:!text-blue-600 [&_.text-muted-foreground]:!text-gray-500 [&_button]:!text-gray-900 [&_[data-radix-select-viewport]]:!bg-white [&_[role=option]]:!text-gray-900 [&_[role=option][data-highlighted]]:!bg-gray-100 [&_textarea]:!bg-white [&_textarea]:!border-gray-300 [&_button[role=combobox]]:!bg-white [&_button[role=combobox]]:!border-gray-300">
+      <Dialog open={!!selected} onOpenChange={(open) => { if (!open && !approving && !saving) closeForm(); }}>
+        <DialogContent className="dashboard-theme max-w-lg max-h-[90dvh] overflow-y-auto [&]:bg-white [&]:text-gray-900 [&]:border-gray-200 [&_*]:!text-gray-900 [&_a]:!text-blue-600 [&_.text-muted-foreground]:!text-gray-500 [&_button]:!text-gray-900 [&_[data-radix-select-viewport]]:!bg-white [&_[role=option]]:!text-gray-900 [&_[role=option][data-highlighted]]:!bg-gray-100 [&_textarea]:!bg-white [&_textarea]:!border-gray-300 [&_button[role=combobox]]:!bg-white [&_button[role=combobox]]:!border-gray-300">
           <DialogHeader>
             <DialogTitle>Заявка на партнёрство</DialogTitle>
           </DialogHeader>
@@ -274,8 +279,8 @@ const AdminPartners = () => {
                 <div className="p-4 rounded-lg bg-green-50 border border-green-200">
                   <p className="text-sm font-medium text-green-800 mb-1">✅ Аккаунт партнёра создан!</p>
                   <p className="text-sm text-green-700">Имя: <strong>{approveResult.name}</strong></p>
-                  <p className="text-sm text-green-700">ПИН-код: <strong className="text-lg">{approveResult.pin}</strong></p>
-                  <p className="text-xs text-green-600 mt-2">Сообщите ПИН-код партнёру для входа в систему</p>
+                  <p className="text-sm text-green-700">Пароль <strong className="text-lg font-mono tracking-wider">{approveResult.pin}</strong></p>
+                  <p className="text-xs text-green-600 mt-2">Передайте пароль партнёру лично. Он виден только до закрытия окна.</p>
                 </div>
               )}
 
@@ -304,16 +309,16 @@ const AdminPartners = () => {
                 />
               </div>
 
-              <div className="flex justify-between gap-2 pt-2">
+              <div className="flex flex-wrap justify-between gap-2 pt-2">
                 {editStatus !== "done" && !approveResult && (
-                  <Button variant="outline" onClick={handleApprove} disabled={approving} className="flex items-center gap-2 !border-gray-300 !text-gray-900 !bg-white hover:!bg-gray-50">
+                  <Button variant="outline" onClick={handleApprove} disabled={approving || saving} className="flex items-center gap-2 !border-gray-300 !text-gray-900 !bg-white hover:!bg-gray-50">
                     {approving ? <Loader2 size={16} className="animate-spin" /> : <UserPlus size={16} />}
                     Одобрить и создать аккаунт
                   </Button>
                 )}
                 <div className="flex gap-2 ml-auto">
-                  <Button variant="outline" onClick={() => setSelected(null)} className="!border-gray-300 !text-gray-900 !bg-white hover:!bg-gray-50">Отмена</Button>
-                  <Button onClick={handleSave} disabled={saving} className="!bg-blue-600 !text-white hover:!bg-blue-700 !border-blue-600">
+                  <Button variant="outline" onClick={closeForm} disabled={approving || saving} className="!border-gray-300 !text-gray-900 !bg-white hover:!bg-gray-50">{approveResult ? "Закрыть" : "Отмена"}</Button>
+                  <Button onClick={handleSave} disabled={approving || saving} className="!bg-blue-600 !text-white hover:!bg-blue-700 !border-blue-600">
                     {saving && <Loader2 size={16} className="animate-spin mr-2" />}
                     Сохранить
                   </Button>

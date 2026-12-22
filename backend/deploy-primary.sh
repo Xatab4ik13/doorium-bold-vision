@@ -9,7 +9,8 @@ BACKUP="/var/backups/doorium-deploy-${STAMP}"
 git clone --depth 1 https://github.com/Xatab4ik13/doorium-bold-vision.git "$SRC"
 node --check "$SRC/backend/server.js"
 files=(server.js package.json topMeasurers.js requestAccess.js requestEvents.js requestNotifications.js
-       bridgeComments.js bridgeComments.sql addressSuggestions.js sessionAuth.js push.js syncGuard.js)
+       bridgeComments.js bridgeComments.sql addressSuggestions.js sessionAuth.js push.js syncGuard.js
+       loginGuard.js passwords.js issuePasswords.js)
 retired=(notify.js bot.js)
 # Build and test before interrupting the running API. No new runtime dependencies.
 for file in "${files[@]}"; do test -s "$SRC/backend/$file"; done

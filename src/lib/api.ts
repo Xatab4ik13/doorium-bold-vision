@@ -12,26 +12,35 @@ export function fileUrl(url?: string | null): string {
   return url;
 }
 
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+  }
+}
+
 interface ApiOptions {
   method?: string;
-  body?: any;
+  body?: object;
   auth?: boolean;
   signal?: AbortSignal;
 }
 
-export async function api<T = any>(endpoint: string, options: ApiOptions = {}): Promise<T> {
+// Запоздалый ответ по прежней сессии не должен закрыть новую.
+function checkSession(res: Response, token: string | null) {
+  if (res.status === 401 && token && token === localStorage.getItem("token")) {
+    window.dispatchEvent(new Event("doorium:session-expired"));
+  }
+}
+
+export async function api<T = unknown>(endpoint: string, options: ApiOptions = {}): Promise<T> {
   const { method = "GET", body, auth = false } = options;
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
 
-  if (auth) {
-    const token = localStorage.getItem("token");
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
-    }
-  }
+  const token = auth ? localStorage.getItem("token") : null;
+  if (token) headers.Authorization = `Bearer ${token}`;
 
   const res = await fetch(`${API_URL}${endpoint}`, {
     method,
@@ -40,10 +49,11 @@ export async function api<T = any>(endpoint: string, options: ApiOptions = {}): 
     signal: options.signal,
   });
 
+  checkSession(res, token);
   const data = await res.json();
 
   if (!res.ok) {
-    throw new Error(data.error || "Ошибка сервера");
+    throw new ApiError(data.error || "Ошибка сервера", res.status);
   }
 
   return data;
@@ -63,8 +73,9 @@ export async function uploadFile(file: File, folder: string = "uploads"): Promis
     body: formData,
   });
 
+  checkSession(res, token);
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || "Ошибка загрузки");
+  if (!res.ok) throw new ApiError(data.error || "Ошибка загрузки", res.status);
   return data;
 }
 

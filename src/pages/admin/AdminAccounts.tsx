@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import IssuePasswords from "./IssuePasswords";
 import DashboardLayout from "@/components/dashboard/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -18,7 +19,6 @@ interface UserAccount {
   phone?: string;
   email?: string;
   notes?: string;
-  pin?: string;
   active: boolean;
   created_at: string;
 }
@@ -93,7 +93,7 @@ const AdminAccounts = () => {
     }
   };
 
-  const handleUpdate = async (id: string, updates: Partial<UserAccount>) => {
+  const handleUpdate = async (id: string, updates: Partial<UserAccount> & { pin?: string }) => {
     try {
       const updated = await api<UserAccount>(`/api/users/${id}`, {
         method: "PUT",
@@ -120,12 +120,15 @@ const AdminAccounts = () => {
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <h1 className="text-2xl font-heading font-bold">Аккаунты</h1>
-          <button
-            onClick={() => setShowCreate(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
-          >
-            <UserPlus size={16} /> Создать
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <IssuePasswords key={authUser?.id} onIssued={fetchUsers} />
+            <button
+              onClick={() => setShowCreate(true)}
+              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              <UserPlus size={16} /> Создать
+            </button>
+          </div>
         </div>
 
         <Card>

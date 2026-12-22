@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import api from "@/lib/api";
-import { X, Save, Loader2, Phone, Mail, StickyNote, Bell, Lock, Eye, EyeOff, Power } from "lucide-react";
+import { isValidPassword } from "@/lib/password";
+import AccountPasswordField from "./AccountPasswordField";
+import { X, Save, Loader2, Phone, Mail, StickyNote, Bell, Power } from "lucide-react";
 import { roleLabels, type UserRole } from "@/data/mockDashboard";
 import { motion, AnimatePresence } from "framer-motion";
 
@@ -12,7 +14,6 @@ interface UserAccount {
   phone?: string;
   email?: string;
   notes?: string;
-  pin?: string;
   active: boolean;
   created_at: string;
 }
@@ -20,7 +21,7 @@ interface UserAccount {
 interface AccountDetailModalProps {
   user: UserAccount;
   onClose: () => void;
-  onSave: (id: string, updates: Partial<UserAccount>) => Promise<void>;
+  onSave: (id: string, updates: Partial<UserAccount> & { pin?: string }) => Promise<void>;
 }
 
 const roleColorMap: Record<UserRole, string> = {
@@ -38,10 +39,10 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
   const [phone, setPhone] = useState(user.phone || "");
   const [email, setEmail] = useState(user.email || "");
   const [notes, setNotes] = useState(user.notes || "");
-  const [pin, setPin] = useState(user.pin || "");
+  const [pin, setPin] = useState("");
   const [role, setRole] = useState<UserRole>(user.role);
   const [active, setActive] = useState(user.active);
-  const [showPin, setShowPin] = useState(false);
+  const invalidPassword = Boolean(pin) && !isValidPassword(pin);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
 
@@ -67,6 +68,7 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
   const inputClass = "w-full px-4 py-2.5 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-primary/30 hover:border-primary/40 transition-all";
 
   const handleSave = async () => {
+    if (saving || invalidPassword) return;
     setSaving(true);
     try {
       await onSave(user.id, {
@@ -146,29 +148,7 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
               <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} className={inputClass} placeholder="+7 999 999 99 99" />
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1.5 flex items-center gap-1.5">
-                <Lock size={12} /> ПИН-код
-              </label>
-              <div className="relative">
-                <input
-                  type={showPin ? "text" : "password"}
-                  inputMode="numeric"
-                  maxLength={4}
-                  value={pin}
-                  onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                  className={inputClass + " pr-10 tracking-[0.5em]"}
-                  placeholder="••••"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPin(!showPin)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
-                >
-                  {showPin ? <EyeOff size={16} /> : <Eye size={16} />}
-                </button>
-              </div>
-            </div>
+            <AccountPasswordField value={pin} onChange={setPin} />
 
             <button
               type="button"
@@ -223,7 +203,7 @@ const AccountDetailModal = ({ user, onClose, onSave }: AccountDetailModalProps) 
             <button onClick={onClose} className="px-5 py-2.5 rounded-xl text-sm font-medium bg-accent text-foreground hover:bg-accent/80 transition-colors">
               Отмена
             </button>
-            <button onClick={handleSave} disabled={saving}
+            <button onClick={handleSave} disabled={saving || invalidPassword}
               className="px-5 py-2.5 rounded-xl text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-all shadow-md shadow-primary/25 disabled:opacity-50 flex items-center gap-2">
               {saving ? <Loader2 size={16} className="animate-spin" /> : <><Save size={16} /> Сохранить</>}
             </button>

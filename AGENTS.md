@@ -7,3 +7,4 @@
 - Use only Web Push, APNs and FCM via backend/push.js. Determine recipients in requestEvents.js. Send after commit and only once per operation. Update docs/push-api.md when changing the contract.
 - Mobile writes use syncGuard.js. Check permissions and version under a row lock. Keep the mutation and idempotency response in one transaction. Update docs/sync-api.md when changing the contract.
 - Keep the DaData token on the server. Use the authenticated suggestions route for CRM and mobile, and its rate-limited public route for anonymous forms.
+- Phone login uses backend/passwords.js, loginGuard.js and sessionAuth.js. Keep eight-digit rules in sync with src/lib/password.ts. Never put credentials into notes, user list responses, notifications or logs. The admin export is delivered once per confirmed operation and must not be cached or retried automatically.

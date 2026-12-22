@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from "react";
 import { unsubscribeWebPush } from "@/lib/webPush";
 
 interface User {
@@ -30,14 +30,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   });
   const [token, setToken] = useState<string | null>(() => localStorage.getItem("token"));
 
-  const login = (newToken: string, newUser: User) => {
+  const login = useCallback((newToken: string, newUser: User) => {
     localStorage.setItem("token", newToken);
     localStorage.setItem("user", JSON.stringify(newUser));
     setToken(newToken);
     setUser(newUser);
-  };
+  }, []);
 
-  const logout = () => {
+  const logout = useCallback(() => {
     void unsubscribeWebPush().catch(() => {});
     localStorage.removeItem("token");
     localStorage.removeItem("user");
@@ -48,7 +48,23 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     sessionStorage.setItem("just_logged_out", "1");
     setToken(null);
     setUser(null);
-  };
+  }, []);
+
+  useEffect(() => {
+    // Сервер отклонил текущую сессию, например после массовой замены паролей.
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === "token" && !localStorage.getItem("token")) {
+        setToken(null);
+        setUser(null);
+      }
+    };
+    window.addEventListener("doorium:session-expired", logout);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("doorium:session-expired", logout);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [logout]);
 
   return (
     <AuthContext.Provider value={{ user, token, login, logout, isAuthenticated: !!token }}>

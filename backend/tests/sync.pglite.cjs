@@ -41,7 +41,7 @@ function harness(db) {
   const log = { info() {}, error(...args) { errors.push(args.join(' ')); } };
   class Command { constructor(data) { this.data = data; } }
   vm.runInNewContext([
-    section('// === Status flow validation', 'function generatePin'),
+    section('// === Status flow validation', 'const app = express();'),
     section('// === Upload / Delete', '// === File proxy'),
     section("app.delete('/api/files'", '// === Auth'),
     section('// === Requests ===', '// === Articles ==='),
