@@ -145,10 +145,25 @@ const s3 = new S3Client({
   }),
 });
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 },
-});
+function singleFileUpload(maxMB) {
+  const maxBytes = maxMB * 1024 * 1024;
+  const receive = multer({
+    storage: multer.memoryStorage(),
+    // Старые версии Multer отклоняют файл уже на границе. Точный размер проверяем ниже.
+    limits: { fileSize: maxBytes + 1 },
+  }).single('file');
+  return (req, res, next) => receive(req, res, err => {
+    if (err && !(err instanceof multer.MulterError)) return next(err);
+    if (err?.code === 'LIMIT_FILE_SIZE' || req.file?.size > maxBytes) {
+      return res.status(400).json({ error: `Файл слишком большой. Максимум ${maxMB} МБ` });
+    }
+    if (err) return res.status(400).json({ error: 'Ошибка загрузки файла' });
+    next();
+  });
+}
+
+const upload = singleFileUpload(80);
+const reclamationUpload = singleFileUpload(10);
 
 const auth = sessionAuth({ pool, jwt, secret: process.env.JWT_SECRET });
 
@@ -166,7 +181,7 @@ app.get('/health', async (req, res) => {
 });
 
 // === Upload / Delete files ===
-app.post('/api/upload', auth, upload.single('file'), syncWrite('Ошибка загрузки', async (req) => {
+app.post('/api/upload', auth, upload, syncWrite('Ошибка загрузки', async (req) => {
   if (!req.file) rejectWrite(400, { error: 'Файл не передан' });
   const ext = req.file.originalname.match(/\.([a-zA-Z0-9]{1,16})$/)?.[1] || 'bin';
   const folder = req.body.folder || 'uploads';
@@ -410,10 +425,9 @@ app.delete('/api/users/:id', auth, async (req, res) => {
 });
 
 // Public upload for reclamation
-app.post('/api/upload/reclamation', upload.single('file'), async (req, res) => {
+app.post('/api/upload/reclamation', reclamationUpload, async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Файл не передан' });
-    if (req.file.size > 10 * 1024 * 1024) return res.status(400).json({ error: 'Максимум 10 МБ' });
     const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
     if (!allowed.includes(req.file.mimetype)) return res.status(400).json({ error: 'Допустимы: JPG, PNG, WEBP, PDF' });
     const ext = req.file.originalname.split('.').pop();
@@ -787,18 +801,17 @@ app.put('/api/requests/:id', auth, syncWrite('Ошибка обновления 
 
   checkRequestWrite(req, request, { version: true });
   // Имена столбцов для SQL берутся только из разрешённого набора.
-  const partnerAllowed = ['client_name', 'client_phone', 'client_address', 'city', 'extra_name', 'extra_phone',
+  const partnerFields = ['client_name', 'client_phone', 'client_address', 'city', 'extra_name', 'extra_phone',
     'work_description', 'interior_doors', 'entrance_doors', 'partitions', 'entrance_panels', 'baseboard_meters',
-    'portals', 'pencil_cases', 'notes', 'photos', 'partner_notes'];
+    'portals', 'pencil_cases', 'photos'];
+  // После закрытия в notes хранится отчёт исполнителя. Партнёр его не перезаписывает.
+  const partnerAllowed = request.status === 'closed' ? partnerFields : [...partnerFields, 'notes', 'partner_notes'];
   const executorAllowed = ['agreed_date', 'status_comment', 'photos', 'status', 'notes', 'accepted_at'];
-  if (role === 'partner' && request.status === 'closed') {
-    rejectWrite(403, { error: 'Закрытые заявки нельзя редактировать' });
-  }
   const allowed = {
     partner: partnerAllowed,
     installer: executorAllowed,
     measurer: [...executorAllowed, 'amount'],
-  }[role] || [...partnerAllowed, ...executorAllowed, 'amount', 'source', 'type', 'partner_id', 'measurer_id',
+  }[role] || [...partnerFields, 'partner_notes', ...executorAllowed, 'amount', 'source', 'type', 'partner_id', 'measurer_id',
     'installer_id', 'installer_2_id', 'installer_3_id', 'installer_4_id', 'closed_at'];
   const forbidden = Object.keys(updates).filter(key => !allowed.includes(key));
   if (forbidden.length) rejectWrite(403, { error: `Вам недоступно изменение: ${forbidden.join(', ')}` });
@@ -1193,9 +1206,14 @@ app.post('/api/estimates', auth, syncWrite('Ошибка сохранения с
 }));
 
 app.delete('/api/estimates/:id', auth, syncWrite('Ошибка удаления сметы', async (req, db) => {
-  if (!['admin', 'manager'].includes(req.user.role)) rejectWrite(403, { error: 'Удаление доступно менеджеру и администратору' });
+  const installer = req.user.role === 'installer';
+  if (!installer && !['admin', 'manager'].includes(req.user.role)) rejectWrite(403, { error: 'Нет доступа' });
   const { rows: [est] } = await db.query('SELECT * FROM estimates WHERE id = $1 FOR UPDATE', [req.params.id]);
   if (est) {
+    if (installer) {
+      if (est.created_by !== req.user.id) rejectWrite(403, { error: 'Нет доступа' });
+      if (est.request_id) await checkEstimateRequest(req, db, est.request_id);
+    }
     checkVersion(req, est);
     await db.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
   }

@@ -19,7 +19,7 @@ async function serve(t) {
   await db.exec(schema.slice(schema.indexOf('CREATE TABLE IF NOT EXISTS users'), schema.indexOf('-- === Create admin user')));
   await db.exec(read('migrations/2026-08_comments_and_extras.sql').replace('CREATE EXTENSION IF NOT EXISTS "pgcrypto";', ''));
   for (const file of ['migrations/sync_versions.sql', 'bridgeComments.sql', 'migrations/doorium_bridge_access.sql']) await db.exec(read(file));
-  const errors = [], events = [];
+  const errors = [], events = [], uploads = [];
   const pool = {
     query: async (sql, args) => {
       if (!args && sql.trim().replace(/;$/, '').includes(';')) return (await db.exec(sql)).at(-1);
@@ -34,6 +34,9 @@ async function serve(t) {
     dotenv: { config() {} },
     express: Object.assign(() => app, { json: express.json }),
     pg: { Pool: class { constructor() { return pool; } } },
+    '@aws-sdk/client-s3': { ...local('@aws-sdk/client-s3'), S3Client: class {
+      async send({ input }) { uploads.push(input.Body.length); }
+    } },
     './addressSuggestions': { createAddressSuggestions: options =>
       local('./addressSuggestions').createAddressSuggestions({ ...options, token: 'mock',
         fetchImpl: async () => ({ ok: true, json: async () => ({ suggestions: [{ value: 'г Москва, ул Лесная' }] }) }) }) },
@@ -62,8 +65,43 @@ async function serve(t) {
     assert.ok(expected.includes(response.status), `${method} ${route}: HTTP ${response.status}, ожидали ${expected}`);
     return { data: await response.json(), replay: response.headers.get('Idempotent-Replayed') };
   }
-  return { request, db, events, errors };
+  return { request, db, events, errors, uploads, baseURL: 'http://127.0.0.1:' + server.address().port + '/api/' };
 }
+
+test('HTTP: загрузка до 80 МБ после входа и до 10 МБ для публичной рекламации', async t => {
+  const { db, request, errors, uploads, baseURL } = await serve(t);
+  const login = { phone: '+70000000001', pin: '02481357' };
+  await db.query("INSERT INTO users (name, role, phone, pin) VALUES ('Монтажник','installer',$1,$2)",
+    [login.phone, login.pin]);
+  const { data: { token } } = await request('POST', 'auth/pin', { body: login });
+  await request('POST', 'upload', { status: 401 });
+  const chunk = Buffer.alloc(1024 * 1024);
+  async function send(route, bytes, auth) {
+    async function* multipart() {
+      yield Buffer.from('--test\r\nContent-Disposition: form-data; name="file"; filename="report.pdf"\r\nContent-Type: application/pdf\r\n\r\n');
+      for (let n = bytes; n > 0; n -= chunk.length) yield chunk.subarray(0, n);
+      yield Buffer.from('\r\n--test--\r\n');
+    }
+    return fetch(baseURL + route, {
+      method: 'POST', body: multipart(), duplex: 'half',
+      headers: { 'Content-Type': 'multipart/form-data; boundary=test', ...(auth && { Authorization: 'Bearer ' + token }) },
+    });
+  }
+  for (const [route, mb, auth] of [['upload', 80, true], ['upload/reclamation', 10, false]]) {
+    const size = mb * chunk.length;
+    const accepted = await send(route, size, auth);
+    assert.equal(accepted.status, 200);
+    assert.ok((await accepted.json()).key);
+    assert.deepEqual(uploads.splice(0), [size]);
+    for (const extra of [1, 2]) {
+      const rejected = await send(route, size + extra, auth);
+      assert.equal(rejected.status, 400);
+      assert.match((await rejected.json()).error, new RegExp(mb + ' МБ'));
+    }
+    assert.deepEqual(uploads, []);
+  }
+  assert.deepEqual(errors, []);
+});
 
 test('HTTP: регистрация, PIN, мобильные устройства, подсказки и повтор заявки офлайн', async t => {
   const { db, request, errors, events } = await serve(t);

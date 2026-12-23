@@ -26,7 +26,7 @@ function harness() {
     return res.code;
   }};
 }
-test('personal estimates list, details and updates use the same owner rule', async () => {
+test('personal estimates are owner-only and only installers may delete their own', async () => {
   for (const role of ['partner','measurer','installer']) {
     const h=harness();
     await h.call('get /api/estimates',role);
@@ -36,7 +36,10 @@ test('personal estimates list, details and updates use the same owner rule', asy
       assert.equal(await h.call(method+' /api/estimates/:id',role),403);
       assert.equal(await h.call(method+' /api/estimates/:id',role,'owner'),200);
     }
-    assert.equal(await h.call('delete /api/estimates/:id',role,'owner'),403);
+    const canDelete = role === 'installer';
+    assert.equal(await h.call('delete /api/estimates/:id', role), 403);
+    assert.equal(await h.call('delete /api/estimates/:id', role, 'owner'), canDelete ? 200 : 403);
+    assert.equal(h.queries.filter(q => q.sql.startsWith('DELETE FROM estimates')).length, canDelete ? 1 : 0);
   }
 });
 test('office can edit saved estimates; a contact change retains lines, discount and total', async () => {

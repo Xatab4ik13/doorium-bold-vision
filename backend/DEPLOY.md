@@ -108,24 +108,30 @@ pm2 startup
 
 ## 7. Nginx reverse proxy
 
-Создайте `/etc/nginx/sites-available/api.doorium.ru`:
+Для новой установки создайте `/etc/nginx/sites-available/api.doorium.ru`. При обновлении проверьте также действующую конфигурацию HTTPS на основном и резервном серверах. Для `/api/upload` задайте лимит тела запроса 85 МБ, чтобы вместе с файлом размером 80 МБ поместились служебные поля multipart. При прежнем лимите 20 МБ Nginx вернёт HTTP 413 до обращения к API.
 
 ```nginx
 server {
     listen 80;
     server_name api.doorium.ru;
 
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection 'upgrade';
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_cache_bypass $http_upgrade;
+    client_max_body_size 20M;
+
+    location = /api/upload {
+        client_max_body_size 85M;
+        proxy_pass http://127.0.0.1:3001;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:3001;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_cache_bypass $http_upgrade;
-        client_max_body_size 20M;
     }
 }
 ```

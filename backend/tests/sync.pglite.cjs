@@ -50,7 +50,7 @@ function harness(db) {
     app, auth() {}, console: log, require: name => require('../' + name), pool, process: { env: {} },
     normalizePhone: s => s, hasClosedAtColumn: true, statusLabels: {}, typeLabels: {},
     ...sync, syncWrite: sync.createSyncWriter(pool, log),
-    upload: { single() {} }, s3: { send(cmd) { events.push('s3 ' + cmd.data.Key); } },
+    upload() {}, s3: { send(cmd) { events.push('s3 ' + cmd.data.Key); } },
     PutObjectCommand: Command, DeleteObjectCommand: Command,
     publishRequestCreated() { events.push('created'); }, publishUpdate() { events.push('updated'); },
     bridgeAutoSync() { events.push('bridge'); }, bridgePushComment() { events.push('flush'); },
@@ -147,6 +147,7 @@ test('mobile sync: retries, role access, bridge delivery, conflicts and deletes'
   estEdit.version = estSaved.body.updated_at;
   await db.query('UPDATE requests SET installer_4_id=null WHERE id=$1', [id]);
   assert.equal((await call('put', estPath, installer, estEdit)).body.code, 'not_assigned');
+  assert.equal((await call('delete', estPath, installer, estEdit)).body.code, 'not_assigned');
   assert.equal((await call('put', path, installer, edit)).code, 403);
   assert.equal((await call('post', '/api/requests/:id/comments', installer, { ...add, key: 'another' })).body.code, 'not_assigned');
   assert.equal((await call('delete', estPath, admin, estEdit)).code, 200);
@@ -166,4 +167,73 @@ test('mobile sync: retries, role access, bridge delivery, conflicts and deletes'
   assert.equal((await call('delete', path, admin, { id, key: 'delete' })).code, 200);
   assert.equal((await call('delete', path, admin, { id, key: 'delete' })).headers['Idempotent-Replayed'], 'true');
   assert.equal((await db.query('SELECT external_id FROM bridge_rejected')).rows[0].external_id, 'remote');
+});
+
+test('installers can delete only their own current estimate, even on the same crew', async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await schema(db);
+  const { call } = harness(db);
+  const [owner, other] = (await db.query(`INSERT INTO users (name,role)
+    VALUES ('Монтажник 1','installer'),('Монтажник 2','installer') RETURNING *`)).rows;
+  const [job] = (await db.query('UPDATE requests SET installer_id=$1, installer_2_id=$2 RETURNING id',
+    [other.id, owner.id])).rows;
+  const created = await call('post', '/api/estimates', owner, {
+    body: { request_id: job.id, client_name: 'Заказчик', total: 50 },
+  });
+  assert.equal(created.code, 200);
+  const path = '/api/estimates/:id';
+  const id = created.body.id;
+  const edit = await call('put', path, owner, { id, body: { total: 60 } });
+  assert.equal(edit.code, 200);
+  const remove = { id, version: created.body.updated_at, key: 'remove-estimate' };
+  assert.equal((await call('delete', path, other, remove)).code, 403);
+  const stale = await call('delete', path, owner, remove);
+  assert.equal(stale.code, 409);
+  assert.equal(stale.body.code, 'version_conflict');
+  assert.equal(stale.body.current.updated_at, edit.body.updated_at);
+  remove.version = edit.body.updated_at;
+  assert.deepEqual((await call('delete', path, owner, remove)).body, { success: true });
+  assert.deepEqual((await db.query('SELECT id FROM estimates WHERE id=$1', [id])).rows, []);
+  const replay = await call('delete', path, owner, remove);
+  assert.equal(replay.headers['Idempotent-Replayed'], 'true');
+  assert.deepEqual(replay.body, { success: true });
+  assert.equal((await call('delete', path, owner, { id })).code, 200);
+});
+
+test('a partner may correct their own closed request while preserving the report and closure', async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await schema(db);
+  const { call, events } = harness(db);
+  const [owner, other] = (await db.query(`INSERT INTO users (name,role)
+    VALUES ('Салон 1','partner'),('Салон 2','partner') RETURNING *`)).rows;
+  const [job] = (await db.query(`UPDATE requests SET partner_id=$1, status='closed',
+    closed_at=now(), notes='Отчёт мастера' RETURNING *`, [owner.id])).rows;
+  const path = '/api/requests/:id';
+  const body = { client_address: 'Новый адрес', work_description: 'Три двери', pencil_cases: 2 };
+  const edit = { id: job.id, body, key: 'correct-closed', version: job.updated_at.toISOString() };
+  assert.equal((await call('put', path, other, edit)).code, 403);
+  for (const [field, value] of Object.entries({
+    status: 'new', closed_at: null, partner_id: other.id, installer_id: other.id,
+    amount: 100, notes: 'Перезаписать отчёт', partner_notes: 'Изменить заметки',
+  })) {
+    const denied = await call('put', path, owner, { ...edit, body: { ...body, [field]: value } });
+    assert.equal(denied.code, 403, field);
+  }
+  assert.deepEqual(events, []);
+  const saved = await call('put', path, owner, edit);
+  assert.equal(saved.code, 200);
+  for (const field of Object.keys(body)) assert.equal(saved.body[field], body[field]);
+  assert.equal(saved.body.status, 'closed');
+  assert.equal(saved.body.closed_at, job.closed_at.toISOString());
+  assert.equal(saved.body.notes, job.notes);
+  assert.ok(saved.body.updated_at > edit.version);
+  const replay = await call('put', path, owner, edit);
+  assert.equal(replay.headers['Idempotent-Replayed'], 'true');
+  assert.deepEqual(replay.body, saved.body);
+  const stale = await call('put', path, owner, { ...edit, key: 'later-edit' });
+  assert.equal(stale.code, 409);
+  assert.equal(stale.body.code, 'version_conflict');
+  assert.deepEqual(events, ['bridge', 'updated']);
 });
