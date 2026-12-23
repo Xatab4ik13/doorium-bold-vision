@@ -99,6 +99,14 @@ function createSyncWriter(pool, log = console) {
       if (key) replay = await lookupReplay(db, req, key, path);
       if (replay) {
         body = replay.response;
+        // До перехода на SQL DATE как строку в кеше могла остаться московская полночь в UTC.
+        // Возвращаем день исходной операции, даже если выезд с тех пор перенесли.
+        if (typeof body.agreed_date === 'string' && body.agreed_date.includes('T')) {
+          const original = new Date(body.agreed_date);
+          if (Number.isFinite(original.getTime())) {
+            body = { ...body, agreed_date: original.toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' }) };
+          }
+        }
       } else {
         req.idempotencyKey = key;
         body = await handler(req, db, job => jobs.push(job));

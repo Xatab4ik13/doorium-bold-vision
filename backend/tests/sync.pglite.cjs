@@ -146,11 +146,17 @@ test('mobile sync: retries, role access, bridge delivery, conflicts and deletes'
   assert.equal((await call('delete', estPath, admin, estEdit)).code, 409);
   estEdit.version = estSaved.body.updated_at;
   await db.query('UPDATE requests SET installer_4_id=null WHERE id=$1', [id]);
-  assert.equal((await call('put', estPath, installer, estEdit)).body.code, 'not_assigned');
-  assert.equal((await call('delete', estPath, installer, estEdit)).body.code, 'not_assigned');
+  const newEstimate = await call('post', '/api/estimates', installer, { ...estimate, key: 'another-estimate' });
+  assert.equal(newEstimate.body.code, 'not_assigned');
   assert.equal((await call('put', path, installer, edit)).code, 403);
   assert.equal((await call('post', '/api/requests/:id/comments', installer, { ...add, key: 'another' })).body.code, 'not_assigned');
-  assert.equal((await call('delete', estPath, admin, estEdit)).code, 200);
+  const afterRemoval = await call('put', estPath, installer, { ...estEdit, body: { total: 70 } });
+  assert.equal(afterRemoval.code, 200);
+  assert.equal(Number(afterRemoval.body.total), 70);
+  assert.equal(afterRemoval.body.request_id, id);
+  assert.equal((await call('delete', estPath, installer, estEdit)).body.code, 'version_conflict');
+  estEdit.version = afterRemoval.body.updated_at;
+  assert.equal((await call('delete', estPath, installer, estEdit)).code, 200);
   assert.equal((await call('delete', estPath, admin, estEdit)).code, 200);
 
   const file = { key: 'photo', file: { originalname: 'фото.jpg' } };
@@ -169,7 +175,7 @@ test('mobile sync: retries, role access, bridge delivery, conflicts and deletes'
   assert.equal((await db.query('SELECT external_id FROM bridge_rejected')).rows[0].external_id, 'remote');
 });
 
-test('installers can delete only their own current estimate, even on the same crew', async t => {
+test('a cancelled visit blocks new estimates, but only the author on the crew can edit and delete an existing one', async t => {
   const db = new PGlite();
   t.after(() => db.close());
   await schema(db);
@@ -178,14 +184,18 @@ test('installers can delete only their own current estimate, even on the same cr
     VALUES ('Монтажник 1','installer'),('Монтажник 2','installer') RETURNING *`)).rows;
   const [job] = (await db.query('UPDATE requests SET installer_id=$1, installer_2_id=$2 RETURNING id',
     [other.id, owner.id])).rows;
-  const created = await call('post', '/api/estimates', owner, {
-    body: { request_id: job.id, client_name: 'Заказчик', total: 50 },
-  });
+  const body = { request_id: job.id, client_name: 'Заказчик', total: 50 };
+  const created = await call('post', '/api/estimates', owner, { body });
   assert.equal(created.code, 200);
   const path = '/api/estimates/:id';
   const id = created.body.id;
-  const edit = await call('put', path, owner, { id, body: { total: 60 } });
+  await db.query("UPDATE requests SET status='cancelled' WHERE id=$1", [job.id]);
+  assert.equal((await call('post', '/api/estimates', owner, { body })).body.code, 'request_cancelled');
+  const update = { id, version: created.body.updated_at, body: { total: 60 } };
+  assert.equal((await call('put', path, other, update)).code, 403);
+  const edit = await call('put', path, owner, update);
   assert.equal(edit.code, 200);
+  assert.equal((await call('put', path, owner, update)).body.code, 'version_conflict');
   const remove = { id, version: created.body.updated_at, key: 'remove-estimate' };
   assert.equal((await call('delete', path, other, remove)).code, 403);
   const stale = await call('delete', path, owner, remove);
@@ -199,6 +209,49 @@ test('installers can delete only their own current estimate, even on the same cr
   assert.equal(replay.headers['Idempotent-Replayed'], 'true');
   assert.deepEqual(replay.body, { success: true });
   assert.equal((await call('delete', path, owner, { id })).code, 200);
+});
+
+test('a linked request copies files and comments but only uses work details supplied in the new form', async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await schema(db);
+  const { call, events } = harness(db);
+  const [partner, other] = (await db.query(`INSERT INTO users (name,role)
+    VALUES ('Салон 1','partner'),('Салон 2','partner') RETURNING *`)).rows;
+  const photo = { url: '/api/files/measurements/plan.pdf', stage: 'measurement' };
+  const [parent] = (await db.query(`UPDATE requests SET partner_id=$1, type='measurement',
+    status='measurement_done', notes='Старый отчёт', photos=$2, interior_doors=4, entrance_doors=1,
+    partitions=2, entrance_panels=1, baseboard_meters=12.5, portals=3, pencil_cases=2 RETURNING *`,
+    [partner.id, JSON.stringify([photo])])).rows;
+  await db.query(`INSERT INTO request_comments (request_id,text,is_deleted)
+    VALUES ($1,'Удалено',true)`, [parent.id]);
+  const path = '/api/requests';
+  const base = { parent_request_id: parent.id, source: 'partner', client_name: 'Клиент',
+    client_phone: '+70000000000', client_address: 'Адрес' };
+  assert.equal((await call('post', path, other, { body: { ...base, type: 'installation' } })).code, 404);
+  for (const [source, type, fields, expectedNotes] of [
+    ['measurement', 'installation', { interior_doors: 3, entrance_doors: 0, portals: null }, null],
+    ['measurement', 'measurement', { notes: 'Новая заметка' }, 'Новая заметка'],
+    ['installation', 'installation', { pencil_cases: 1, baseboard_meters: null, comment: 'Новая запись' }, 'Новая запись'],
+    ['installation', 'reclamation', { notes: parent.notes }, null], // Старая форма без явного ввода заметки.
+  ]) {
+    await db.query('UPDATE requests SET type=$1, status=$2 WHERE id=$3',
+      [source, source === 'measurement' ? 'measurement_done' : 'closed', parent.id]);
+    const create = { key: source + '-' + type, body: { ...base, type, ...fields } };
+    const { code, body: child } = await call('post', path, partner, create);
+    assert.equal(code, 200);
+    assert.equal(child.parent_request_id, parent.id);
+    assert.equal(child.notes, expectedNotes);
+    for (const field of ['interior_doors', 'entrance_doors', 'partitions', 'entrance_panels',
+      'baseboard_meters', 'portals', 'pencil_cases']) {
+      assert.equal(child[field], fields[field] ?? null, type + ' ' + field);
+    }
+    assert.deepEqual(child.photos, [photo]);
+    assert.deepEqual((await call('post', path, partner, create)).body, child);
+    const comments = await db.query('SELECT text FROM request_comments WHERE request_id=$1', [child.id]);
+    assert.deepEqual(comments.rows, [{ text: 'Архив' }]);
+    assert.deepEqual(events.splice(0), ['created']);
+  }
 });
 
 test('a partner may correct their own closed request while preserving the report and closure', async t => {

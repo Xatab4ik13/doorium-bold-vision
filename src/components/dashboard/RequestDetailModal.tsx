@@ -282,7 +282,6 @@ const RequestDetailModal = ({ request, onClose, onSave, onDelete, onSendToInstal
           extra_name: request.extra_name,
           extra_phone: request.extra_phone,
           work_description: request.work_description,
-          notes: request.notes,
           source: request.source,
           partner_id: request.partner_id,
           parent_request_id: request.id,

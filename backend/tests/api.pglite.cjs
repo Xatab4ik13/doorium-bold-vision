@@ -9,11 +9,15 @@ const { randomUUID } = require('node:crypto');
 const { PGlite } = require('@electric-sql/pglite');
 const express = require('express');
 const { once } = require('node:events');
+const { Readable } = require('node:stream');
 const local = createRequire(path.join(__dirname, '../server.js'));
 const read = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 
-async function serve(t) {
-  const db = new PGlite();
+async function serve(t, { download } = {}) {
+  const pg = local('pg');
+  const dateOID = pg.types.builtins.DATE;
+  let dateParser = pg.types.getTypeParser(dateOID);
+  const db = new PGlite({ parsers: { [dateOID]: raw => dateParser(raw) } });
   t.after(() => db.close());
   const schema = read('schema.sql');
   await db.exec(schema.slice(schema.indexOf('CREATE TABLE IF NOT EXISTS users'), schema.indexOf('-- === Create admin user')));
@@ -33,9 +37,17 @@ async function serve(t) {
   const mocks = {
     dotenv: { config() {} },
     express: Object.assign(() => app, { json: express.json }),
-    pg: { Pool: class { constructor() { return pool; } } },
+    pg: { ...pg, Pool: class {
+      constructor({ types = pg.types }) {
+        dateParser = types.getTypeParser(dateOID);
+        return pool;
+      }
+    } },
     '@aws-sdk/client-s3': { ...local('@aws-sdk/client-s3'), S3Client: class {
-      async send({ input }) { uploads.push(input.Body.length); }
+      async send({ input }) {
+        if (download && !input.Body) return download(input);
+        uploads.push(input.Body.length);
+      }
     } },
     './addressSuggestions': { createAddressSuggestions: options =>
       local('./addressSuggestions').createAddressSuggestions({ ...options, token: 'mock',
@@ -100,6 +112,67 @@ test('HTTP: загрузка до 80 МБ после входа и до 10 МБ 
     }
     assert.deepEqual(uploads, []);
   }
+  assert.deepEqual(errors, []);
+});
+
+test('HTTP: до трёх попыток чтения файла с прежним Range, без повторов при 404', async t => {
+  const calls = [];
+  const failing = [502, 503, null, 504, 'xml', 502, 404];
+  const { baseURL } = await serve(t, { download(input) {
+    calls.push(input);
+    const code = failing.shift();
+    if (code === 'xml') throw Error('XML parse error: invalid S3 response');
+    if (code !== null) throw Object.assign(Error('S3'), { $metadata: { httpStatusCode: code } });
+    return { Body: Readable.from([Buffer.from('pdf')]), ContentLength: 3, ContentRange: 'bytes 1-3/8' };
+  } });
+  const file = baseURL + 'files/measurements/visit.pdf';
+  const partial = await fetch(file, { headers: { Range: 'bytes=1-3' } });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('content-range'), 'bytes 1-3/8');
+  assert.equal(await partial.text(), 'pdf');
+  assert.deepEqual(calls.map(({ Key, Range }) => [Key, Range]), Array(3).fill(['measurements/visit.pdf', 'bytes=1-3']));
+  const failed = await fetch(file);
+  assert.equal(failed.status, 500);
+  assert.equal(calls.length, 6);
+  const missing = await fetch(file);
+  assert.equal(missing.status, 404);
+  assert.equal(calls.length, 7);
+});
+
+test('HTTP: дата выезда одинакова в списке, карточке, правке, конфликте и старом ответе офлайн', async t => {
+  const { db, request, errors } = await serve(t);
+  const login = { phone: '+70000000001', pin: '02481357' };
+  const { rows: [actor] } = await db.query(
+    "INSERT INTO users (name, role, phone, pin) VALUES ('Монтажник','installer',$1,$2) RETURNING id",
+    [login.phone, login.pin]);
+  const { data: { token } } = await request('POST', 'auth/pin', { body: login });
+  const { rows: [row] } = await db.query(`INSERT INTO requests
+    (number,client_name,client_phone,client_address,installer_id,type,status,agreed_date)
+    VALUES ('REQ-001','Тест','+70000000000','Адрес',$1,'installation','date_agreed','2026-12-24') RETURNING id`,
+    [actor.id]);
+  const route = 'requests/' + row.id;
+  const list = await request('GET', 'requests?page=1&limit=1000', { token });
+  assert.equal(list.data.data[0].agreed_date, '2026-12-24');
+  const { data: initial } = await request('GET', route, { token });
+  assert.equal(initial.agreed_date, '2026-12-24');
+  assert.match(initial.updated_at, /T.*Z$/);
+  const key = randomUUID();
+  const headers = { 'X-Expected-Updated-At': initial.updated_at, 'Idempotency-Key': key };
+  const body = { agreed_date: '2026-12-25' };
+  const saved = await request('PUT', route, { token, headers, body });
+  assert.equal(saved.data.agreed_date, '2026-12-25');
+  const stale = await request('PUT', route, { token, body, status: 409,
+    headers: { 'X-Expected-Updated-At': initial.updated_at } });
+  assert.equal(stale.data.current.agreed_date, '2026-12-25');
+  assert.equal(stale.data.current.updated_at, saved.data.updated_at);
+  // Старый ответ сохранён до смены формата. Новое назначение не должно менять результат повтора.
+  await db.query("UPDATE requests SET agreed_date = NULL WHERE id = $1", [row.id]);
+  await db.query(`UPDATE idempotency_keys SET response = jsonb_set(response, '{agreed_date}',
+    '"2026-12-24T21:00:00.000Z"'::jsonb) WHERE key = $1`, [key]);
+  const replay = await request('PUT', route, { token, headers, body });
+  assert.equal(replay.replay, 'true');
+  assert.deepEqual(replay.data, saved.data);
+  assert.equal((await request('GET', route, { token })).data.agreed_date, null);
   assert.deepEqual(errors, []);
 });
 

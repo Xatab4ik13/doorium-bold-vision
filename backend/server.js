@@ -2,7 +2,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const { Pool } = require('pg');
+const { Pool, TypeOverrides, types } = require('pg');
 const { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { NodeHttpHandler } = require('@smithy/node-http-handler');
 const https = require('https');
@@ -111,7 +111,11 @@ app.use(cors({
 }));
 app.use(express.json());
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+// SQL DATE — календарный день. При сериализации местной полуночи в UTC теряется день выезда.
+// Парсер действует только в этом пуле и не меняет TIMESTAMPTZ, включая версии записей.
+const calendarTypes = new TypeOverrides();
+calendarTypes.setTypeParser(types.builtins.DATE, value => value);
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, types: calendarTypes });
 const { createPush, validateDevice, validSubscription } = require('./push');
 const push = createPush({ pool, webpush });
 const { publishRequestCreated, publishUpdate, publishComment } = require('./requestNotifications').createRequestNotifications({
@@ -201,6 +205,20 @@ app.post('/api/upload', auth, upload, syncWrite('Ошибка загрузки',
 }));
 
 // === File proxy: streams S3 objects through our domain ===
+// Повторяем только чтение объекта до начала передачи ответа. Для PDF и видео сохраняем Range.
+async function readFileObject(input) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await s3.send(new GetObjectCommand(input));
+    } catch (error) {
+      const status = error.$metadata?.httpStatusCode ?? error.$response?.statusCode;
+      const transient = [502, 503, 504].includes(status) || /XML parse error/i.test(error.message || '');
+      if (!transient || attempt >= 3) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+    }
+  }
+}
+
 // Public access (matches previous S3 ACL: public-read)
 // Supports HTTP Range for video/PDF seeking
 // RegExp route is compatible with Express 5/path-to-regexp v8 wildcards
@@ -210,12 +228,13 @@ app.get(/^\/api\/files\/(.+)$/, async (req, res) => {
     if (!key) return res.status(400).send('Key required');
 
     const range = req.headers.range;
-    const cmd = new GetObjectCommand({
+    const s3Res = await readFileObject({
       Bucket: process.env.S3_BUCKET,
       Key: key,
       ...(range ? { Range: range } : {}),
     });
-    const s3Res = await s3.send(cmd);
+    if (res.destroyed) return s3Res.Body.destroy();
+    res.once('close', () => s3Res.Body.destroy());
 
     if (s3Res.ContentType) res.setHeader('Content-Type', s3Res.ContentType);
     if (s3Res.ContentLength != null) res.setHeader('Content-Length', s3Res.ContentLength);
@@ -773,10 +792,17 @@ app.post('/api/requests', auth, syncWrite('Ошибка создания зая�
 
   const partnerId = req.user.role === 'partner' ? req.user.id : (parentRow?.partner_id || req.body.partner_id || null);
 
+  // Связанная заявка наследует файлы и обсуждение. Отчёт и объёмы работ относятся к прежней заявке.
+  // Старые версии веб-формы присылали исходный отчёт в notes без участия пользователя.
+  const notes = comment ?? (parentRow && req.body.notes === parentRow.notes ? null : req.body.notes) ?? null;
   const { rows } = await db.query(
     `INSERT INTO requests (number, partner_id, client_name, client_phone, client_address, city, type, work_description, source, notes, extra_name, extra_phone, photos, interior_doors, entrance_doors, partitions, entrance_panels, baseboard_meters, portals, pencil_cases, parent_request_id, status)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, 'new') RETURNING *`,
-    [number, partnerId, client_name, client_phone, client_address, city || null, type || 'measurement', work_description || null, source || 'site', comment ?? req.body.notes ?? parentRow?.notes ?? null, extra_name || null, extra_phone || null, JSON.stringify(newPhotos), interior_doors ?? parentRow?.interior_doors ?? null, entrance_doors ?? parentRow?.entrance_doors ?? null, partitions ?? parentRow?.partitions ?? null, entrance_panels ?? parentRow?.entrance_panels ?? null, baseboard_meters ?? parentRow?.baseboard_meters ?? null, portals ?? parentRow?.portals ?? null, pencil_cases ?? parentRow?.pencil_cases ?? null, parent_request_id || null]
+    [number, partnerId, client_name, client_phone, client_address, city || null, type || 'measurement',
+      work_description || null, source || 'site', notes, extra_name || null, extra_phone || null,
+      JSON.stringify(newPhotos), interior_doors ?? null, entrance_doors ?? null, partitions ?? null,
+      entrance_panels ?? null, baseboard_meters ?? null, portals ?? null, pencil_cases ?? null,
+      parent_request_id || null]
   );
 
   const req_data = rows[0];
@@ -1179,7 +1205,8 @@ app.put('/api/estimates/:id', auth, syncWrite('Ошибка обновления
   if (!['admin', 'manager'].includes(req.user.role) && est.created_by !== req.user.id) {
     rejectWrite(403, { error: 'Нет доступа' });
   }
-  if (est.request_id) await checkEstimateRequest(req, db, est.request_id);
+  // Назначение проверяется при создании. Снятие с выезда не меняет автора личной сметы.
+  if (est.request_id && req.user.role !== 'installer') await checkEstimateRequest(req, db, est.request_id);
   checkVersion(req, est);
   const { client_name, client_phone, client_address, city, items, discount, total } = req.body;
   const { rows } = await db.query(
@@ -1210,10 +1237,7 @@ app.delete('/api/estimates/:id', auth, syncWrite('Ошибка удаления 
   if (!installer && !['admin', 'manager'].includes(req.user.role)) rejectWrite(403, { error: 'Нет доступа' });
   const { rows: [est] } = await db.query('SELECT * FROM estimates WHERE id = $1 FOR UPDATE', [req.params.id]);
   if (est) {
-    if (installer) {
-      if (est.created_by !== req.user.id) rejectWrite(403, { error: 'Нет доступа' });
-      if (est.request_id) await checkEstimateRequest(req, db, est.request_id);
-    }
+    if (installer && est.created_by !== req.user.id) rejectWrite(403, { error: 'Нет доступа' });
     checkVersion(req, est);
     await db.query('DELETE FROM estimates WHERE id = $1', [req.params.id]);
   }

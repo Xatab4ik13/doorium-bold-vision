@@ -68,6 +68,44 @@ test('installer sees the same filtered data in the list, details and save respon
   assert.equal(request.photos[0].uploaded_by, 'p');
 });
 
+test('legacy measurement PDFs remain visible in installations and reclamation files keep their own group', () => {
+  for (const [type, folder, expected] of [
+    ['installation', 'measurements', 'measurement'],
+    ['reclamation', 'reclamations', 'general'],
+  ]) {
+    const urls = [
+      `/api/files/${folder}/old.pdf`,
+      `https://api.doorium.ru/api/files/${folder}/old%20photo.jpg`,
+      `https://api.primedoor.ru/api/files/${folder}/old.pdf?key=x%2By`,
+      `https://s3.twcstorage.ru/bucket/${folder}/scan.pdf`,
+    ];
+    const photos = [urls[0], { url: urls[1] }, { url: urls[2], stage: 'general' }, { url: urls[3], uploaded_by: 'm' }];
+    const row = { ...request, type, photos };
+    const visible = requestForRole(installer, row).photos;
+    assert.deepEqual(visible, urls.map(url => ({ url, stage: expected })));
+    assert.deepEqual(requestForRole(measurer, row).photos, []);
+    assert.equal(requestForRole(admin, row).photos.at(-1).uploaded_by, 'm');
+    assert.equal(photos[1].stage, undefined);
+    assert.equal(photos[2].stage, 'general');
+  }
+});
+
+test('legacy folder hints cannot override the stored role, stage or give a measurer installation files', () => {
+  const photos = [
+    { url: '/api/files/measurements/private.pdf', stage: 'partner' },
+    { url: '/api/files/measurements/partner.pdf', source: 'partner', uploaded_by: 'p' },
+    { url: '/api/files/measurements/install.pdf', stage: 'installation' },
+    { url: '/api/files/measurements/crew.pdf', source: 'installer' },
+    { url: '/api/files/installations/old.pdf' },
+    { url: '/api/files/reclamations/old.pdf' },
+    { url: 'https://api.primedoor.ru/download/42?file=/api/files/measurements/a.pdf' },
+  ];
+  assert.deepEqual(requestForRole(installer, { ...request, type: 'installation', photos }).photos.map(p => p.stage),
+    ['partner', 'partner', 'installation', 'installation', 'installation', 'general', 'installation']);
+  const visible = requestForRole(measurer, { ...request, photos }).photos;
+  assert.deepEqual(visible.map(p => p.url), [photos[0].url, photos[1].url, photos[6].url]);
+});
+
 test('measurer report appends files without losing hidden and older attachments', async () => {
   const visible = requestForRole(measurer, request);
   assert.equal(visible.partner_name, 'Салон');
@@ -100,6 +138,11 @@ test('only staff replace the list; new files get the actual role and user', () =
   }
   assert.deepEqual(stampPhotos(admin, request.photos, [{ url: 'plan' }]), [request.photos[0]]);
   assert.deepEqual(stampPhotos(admin, request.photos, []), []);
+  const legacy = { url: '/api/files/measurements/plan.pdf', source: 'partner', uploaded_by: 'p' };
+  assert.deepEqual(stampPhotos(admin, [], [legacy], 'installation'), [
+    { url: legacy.url, source: 'admin', uploaded_by: 'a', stage: 'measurement' },
+  ]);
+  assert.equal(stampPhotos(installer, [], [legacy], 'installation')[0].stage, 'installation');
 });
 
 test('conversion to installation preserves measurement data even when the PWA resends files', async () => {

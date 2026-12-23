@@ -235,7 +235,6 @@ const ManagerDashboard = () => {
               extra_name: req.extra_name,
               extra_phone: req.extra_phone,
               work_description: req.work_description,
-              notes: req.notes,
               photos: req.photos,
               source: req.source,
               partner_id: req.partner_id,

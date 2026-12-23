@@ -24,11 +24,31 @@ function writeProblem(user, request) {
   return null;
 }
 
-// У старой PWA stage часто равен general. Если автор неизвестен, используем тип
-// исходной заявки, до копирования файлов из замера в монтаж.
-function photoStage(photo, requestType) {
+function recordedStage(photo) {
   if (['partner', 'measurement', 'installation'].includes(photo?.stage)) return photo.stage;
-  return FILE_STAGE[photo?.source] || (requestType === 'measurement' ? 'measurement' : 'installation');
+  if (Object.hasOwn(FILE_STAGE, photo?.source)) return FILE_STAGE[photo.source];
+}
+
+// У старой PWA этап пустой или general. Выделенная папка сохраняется при переносе
+// из замера в монтаж. Для ссылок моста читаем только путь, сам URL не меняем.
+function legacyFileStage(raw) {
+  if (typeof raw !== 'string') return;
+  let url;
+  try { url = new URL(raw, 'https://api.doorium.ru'); } catch { return; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port) return;
+  let path = url.pathname;
+  if (url.hostname === 'twcstorage.ru' || url.hostname.endsWith('.twcstorage.ru')) {
+    // В старых ссылках Timeweb сначала идёт имя бакета.
+    path = path.replace(/^\/[^/]+\//, '/api/files/');
+  } else if (url.hostname !== 'api.doorium.ru' && url.origin !== 'https://api.primedoor.ru') return;
+  if (path.startsWith('/api/files/measurements/')) return 'measurement';
+  if (path.startsWith('/api/files/installations/')) return 'installation';
+  if (path.startsWith('/api/files/reclamations/')) return 'general';
+}
+
+function photoStage(photo, requestType) {
+  return recordedStage(photo) || legacyFileStage(photo?.url)
+    || (requestType === 'measurement' ? 'measurement' : 'installation');
 }
 
 function photoObject(photo) {
@@ -37,14 +57,21 @@ function photoObject(photo) {
 
 function photosForRole(role, photos, requestType) {
   if (!Array.isArray(photos)) return photos;
-  return photos
-    .map(photoObject)
-    .filter(photo => photo?.url && (role !== 'measurer' || photoStage(photo, requestType) !== 'installation'))
-    .map(photo => {
-      const item = { ...photo, stage: photoStage(photo, requestType) };
-      if (!isStaff(role)) delete item.uploaded_by;
-      return item;
-    });
+  const visible = [];
+  for (const value of photos) {
+    const photo = photoObject(value);
+    if (!photo?.url) continue;
+    const stage = photoStage(photo, requestType);
+    if (role === 'measurer') {
+      if (stage !== 'measurement' && stage !== 'partner') continue;
+      // Папка сама по себе не даёт замерщику доступа к файлам другой заявки.
+      if (requestType !== 'measurement' && !recordedStage(photo)) continue;
+    }
+    const item = { ...photo, stage };
+    if (!isStaff(role)) delete item.uploaded_by;
+    visible.push(item);
+  }
+  return visible;
 }
 
 function requestForRole(user, row) {
@@ -78,7 +105,7 @@ function stampPhotos(user, existing, incoming, requestType, keepExisting = !isSt
     if (old) {
       result.set(photo.url, old);
     } else {
-      const stage = FILE_STAGE[user.role] || photoStage({ stage: photo.stage }, requestType);
+      const stage = FILE_STAGE[user.role] || photoStage({ stage: photo.stage, url: photo.url }, requestType);
       result.set(photo.url, { ...photo, stage, source: user.role, uploaded_by: user.id });
     }
   }
